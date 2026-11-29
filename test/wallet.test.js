@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   WalletClient,
   EmbeddedWalletClient,
+  EmbeddedTransportError,
   DemoWalletClient,
   DEFAULT_PRIMARY_URI,
   LIGHTNING_FEE_HEADROOM_SATS,
@@ -4709,6 +4710,74 @@ test("a pre-witness refusal spends nothing, and the next review pays the address
   }
 });
 
+test("losing the embedded reply after signing keeps the funding envelope locked", async () => {
+  const { client, calls } = embeddedFixture({
+    "/utxos": CONFIRMED_COIN,
+    "/direct-funding/send": { status: "SIGNED_PENDING", fundingTxid: "ef".repeat(32) },
+  });
+  const request = client._runtime.request.bind(client._runtime);
+  client._runtime.request = async command => {
+    const result = await request(command);
+    if (command.path.endsWith("/direct-funding/send")) {
+      assert.equal(result.status, "SIGNED_PENDING");
+      throw new EmbeddedTransportError();
+    }
+    return result;
+  };
+  const pay = () => client.prepareSend({ request: FUNDING_URI() });
+  const sent = await client.send(await pay());
+  assert.equal(sent.status, "uncertain");
+  const next = await pay();
+  assert.equal(next.method, "direct-funding");
+  await assert.rejects(client.send(next), { code: "ALREADY_SUBMITTED" });
+  assert.equal(calls.filter(call => call.path === "/direct-funding/send").length, 1);
+  assert.ok(!calls.some(call => call.path === "/channel/splice-out"));
+});
+
+test("a closed embedded session refuses before the payment reaches the engine", async () => {
+  for (const [path, input] of [
+    ["/channel/splice-out", { request: ADDRESS, amountSats: 25000 }],
+    ["/invoice/pay-safe", { request: INVOICE }],
+    ["/direct-funding/send", { request: FUNDING_URI() }],
+  ]) {
+    const { client, calls } = embeddedFixture({
+      "/utxos": CONFIRMED_COIN,
+      "/direct-funding/send": { status: "SIGNED_PENDING", fundingTxid: "ef".repeat(32) },
+    });
+    const submit = client._runtime.request.bind(client._runtime);
+    let closed = true;
+    client._runtime.request = command => {
+      if (closed && command.path.endsWith(path))
+        throw Object.assign(new Error("Unlock the local wallet before continuing."), { code: "ENGINE_CLOSED" });
+      return submit(command);
+    };
+    const review = await client.prepareSend(input);
+    const refused = await client.send(review);
+    assert.equal(refused.status, "failed");
+    assert.equal(refused.message, "Unlock the local wallet before continuing.");
+    assert.equal(calls.filter(c => c.path === path).length, 0);
+    closed = false;
+    const retry = await client.prepareSend(input);
+    assert.equal(retry.method, review.method);
+    assert.ok(["pending", "completed"].includes((await client.send(retry)).status));
+    assert.equal(calls.filter(c => c.path === path).length, 1);
+  }
+});
+
+test("a lost embedded reply or remote ENGINE_CLOSED is never proof the invoice was refused", async () => {
+  const lost = Object.assign(new EmbeddedTransportError(), { code: "ENGINE_CLOSED", status: 403 });
+  const remote = result({ ok: false, error: { code: "ENGINE_CLOSED", message: "Closed" } }, 503);
+  for (const { client, calls } of [
+    embeddedFixture({ "/invoice/pay-safe": lost }),
+    fixture({ "/invoice/pay-safe": { response: remote } }),
+  ]) {
+    const input = { request: INVOICE };
+    assert.equal((await client.send(await client.prepareSend(input))).status, "uncertain");
+    await assert.rejects(client.prepareSend(input), { code: "ALREADY_SUBMITTED" });
+    assert.equal(calls.filter(c => c.path === "/invoice/pay-safe").length, 1);
+  }
+});
+
 test("a lost host connection during a direct funding stays uncertain and is never retried", async () => {
   const { client, calls } = fixture({
     "/utxos": CONFIRMED_COIN,
@@ -5792,13 +5861,13 @@ test("send max retained commitment cost stays in total and out of available bala
   assert.equal(balance.pendingSats, 0);
 });
 
-function drainFixture(overrides = {}, options = {}) {
+function drainFixture(overrides = {}, options = {}, create = fixture) {
   let progress;
   const base = (requestId, address) => ({ requestId, address, revision: 1, phase: 'review',
     amountSats: 11200, feeSats: 800, debitSats: 12000, reviewedDebitSats: 12000,
     closeAmountSats: 9500, closeFeeSats: 500, sweepAmountSats: 1700, sweepFeeSats: 300,
     feeEstimated: true, txids: [], createdAt: NOW, expiresAt: NOW + 120000 });
-  const f = fixture({
+  const f = create({
     '/api/config': { drainAvailable: true },
     '/drain/quote': ({requestId, address}) => (progress = base(requestId, address)),
     '/drain/send': ({requestId}) => {
@@ -5860,6 +5929,14 @@ test('drain rejects another quote identity and inconsistent component amounts', 
     await assert.rejects(f.client.prepareDrain({address: ADDRESS}));
     assert.equal(f.calls.some(c => c.path === '/drain/send'), false);
   }
+});
+
+test('a drain refused before embedded dispatch stays available to review after unlock', async () => {
+  const f = drainFixture({ '/drain/send': Object.assign(new Error('Unlock the wallet.'), { code: 'ENGINE_CLOSED' }) }, {}, embeddedFixture);
+  const review = await f.client.prepareDrain({ address: ADDRESS });
+  await assert.rejects(f.client.send(review), { code: 'ENGINE_CLOSED' });
+  assert.ok(!f.calls.some(c => c.path === '/drain'));
+  assert.equal((await f.client.prepareDrain({ address: ADDRESS })).method, 'drain');
 });
 
 test('drain resolves a lost submit reply by identity without submitting again', async () => {
