@@ -1286,8 +1286,22 @@ const validateReceiveMode = (mode) =>
     "Choose a supported receive mode.",
     "INVALID_PARAMS",
   );
+const closedEmbeddedSession = (client, error) =>
+  client.embedded && error instanceof WalletError &&
+  error.code === "ENGINE_CLOSED" && !(error.cause instanceof EmbeddedTransportError);
+const sendFailure = (review, error, refused) => ({
+  id: review.id,
+  status: refused ? "failed" : "uncertain",
+  amountSats: review.amountSats,
+  feeSats: review.feeSats,
+  feeKnown: true,
+  feeEstimated: true,
+  message: refused
+    ? error.message
+    : "The connection ended without a final result. The payment may still complete. Check Activity; do not send it again.",
+});
 const knownRefusal = (error) =>
-  error instanceof WalletError &&
+  error instanceof WalletError && !(error.cause instanceof EmbeddedTransportError) &&
   ([401, 403, 404].includes(error.status) ||
     [
       "INVALID_PARAMS",
@@ -2357,6 +2371,7 @@ export class WalletClient {
     };
     try { progress = validate(await this._request(base + held.path, "POST", held.body)); }
     catch (error) {
+      if (closedEmbeddedSession(this, error)) throw error;
       problem = error;
       try { progress = validate(await this._request(`${base}/drain?requestId=${encodeURIComponent(review.id)}`)); }
       catch { /* The saved identity is checked again after reconnect. */ }
@@ -2932,16 +2947,8 @@ export class WalletClient {
         throw new WalletError("The available balance changed. Review this max payment again.", "QUOTE_EXPIRED");
       }
       result = {
-        id: review.id,
-        status: knownRefusal(error) ? "failed" : "uncertain",
-        amountSats: review.amountSats,
-        feeSats: review.feeSats,
-        feeKnown: true,
-        feeEstimated: true,
+        ...sendFailure(review, error, closedEmbeddedSession(this, error) || knownRefusal(error)),
         ...(held.paymentHash ? { paymentHash: held.paymentHash } : {}),
-        message: knownRefusal(error)
-          ? error.message
-          : "The connection ended without a final result. The payment may still complete. Check Activity; do not send it again.",
       };
     }
     await this._recordSubmission(review, held, result);
@@ -2967,19 +2974,14 @@ export class WalletClient {
     } catch (error) {
       // A rejection returned by the embedded engine is pre-witness. Its
       // worker transport can also disconnect after the witness has left.
+      if (closedEmbeddedSession(this, error)) {
+        this._paymentLocks.delete(`${held.walletId}:df:${held.envelope}`);
+        return sendFailure(review, error, true);
+      }
       if ((this.embedded && !(error.cause instanceof EmbeddedTransportError)) || knownRefusal(error)) {
         answer = error instanceof Error ? error : new Error(String(error));
       } else {
-        return {
-          id: review.id,
-          status: "uncertain",
-          amountSats: review.amountSats,
-          feeSats: review.feeSats,
-          feeKnown: true,
-          feeEstimated: true,
-          message:
-            "The connection ended without a final result. The payment may still complete. Check Activity; do not send it again.",
-        };
+        return sendFailure(review, error, false);
       }
     }
     const outcome = fundingOutcome(answer);
@@ -4832,15 +4834,16 @@ export class EmbeddedWalletClient extends WalletClient {
         (readOnly
           ? "The local wallet engine is unavailable. Unlock it and refresh."
           : "The local wallet did not confirm the result. Check Activity before attempting this action again.");
+      const lostReply = error instanceof EmbeddedTransportError;
       const code =
-        text(error?.code) ||
+        (!lostReply && text(error?.code)) ||
         (readOnly ? "ENGINE_UNAVAILABLE" : "RESULT_UNCERTAIN");
       const failure = new WalletError(
         message,
         code,
-        typeof error?.status === "number" ? error.status : undefined,
+        !lostReply && typeof error?.status === "number" ? error.status : undefined,
       );
-      if (error instanceof EmbeddedTransportError) failure.cause = error;
+      if (lostReply) failure.cause = error;
       throw failure;
     }
   }

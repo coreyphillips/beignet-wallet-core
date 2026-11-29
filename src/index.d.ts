@@ -750,9 +750,11 @@ export interface EmbeddedRuntimeRequest {
   path: string;
   body?: unknown;
 }
-/** Local engine or worker RPC. Raw route results; never a remote wallet host. */
 /** Throw this when the adapter cannot recover the engine reply, including after dispatch. */
 export class EmbeddedTransportError extends Error {}
+/** Local engine or worker RPC returning raw route results.
+ * Reserve ENGINE_CLOSED for refusing a request before dispatch to the engine.
+ * Throw EmbeddedTransportError when its reply may have been lost after dispatch. */
 export interface EmbeddedRuntime {
   request(request: EmbeddedRuntimeRequest): unknown | Promise<unknown>;
   close?(): void | Promise<void>;
