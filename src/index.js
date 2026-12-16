@@ -765,7 +765,7 @@ function drainRecord(value) {
   requires(value && /^[a-zA-Z0-9_-]{8,128}$/.test(value.requestId) &&
     DRAIN_PHASES.has(value.phase) && typeof value.address === "string" &&
     value.address.length > 0 && value.address.length <= 128 &&
-    Array.isArray(value.txids) && value.txids.length <= 2 &&
+    Array.isArray(value.txids) && value.txids.length <= (value.forceClose ? 4 : 2) &&
     value.txids.every((id) => typeof id === "string" && /^[a-f0-9]{64}$/.test(id)),
     "The wallet returned incomplete drain tracking.", "INVALID_RESPONSE");
   const row = { requestId: value.requestId, phase: value.phase, address: value.address,
@@ -776,6 +776,14 @@ function drainRecord(value) {
     row.closeAmountSats + row.sweepAmountSats === row.amountSats &&
     row.closeFeeSats + row.sweepFeeSats === row.feeSats,
     "The wallet returned inconsistent drain amounts.", "INVALID_RESPONSE");
+  if (value.forceClose !== undefined) {
+    const force = value.forceClose;
+    requires(force && typeof force.channelId === "string" && /^[a-f0-9]{64}$/.test(force.channelId) &&
+      Number.isSafeInteger(force.delayBlocks) && force.delayBlocks > 0 && force.delayBlocks <= 65535 &&
+      typeof force.claimConfirmed === "boolean", "Invalid force close details.", "INVALID_RESPONSE");
+    row.forceClose = { channelId: force.channelId, delayBlocks: force.delayBlocks,
+      confirmationHeight: integerField(force.confirmationHeight, "close height"), claimConfirmed: force.claimConfirmed };
+  }
   if (value.startedAt !== undefined) row.startedAt = integerField(value.startedAt, "drain start time");
   if (value.residualSats !== undefined) row.residualSats = integerField(value.residualSats, "remaining balance");
   return row;
@@ -783,9 +791,17 @@ function drainRecord(value) {
 const drainStatus = (phase) => phase === "completed" ? "completed" :
   phase === "cancelled" ? "failed" : phase === "review" ? "uncertain" : "pending";
 
+function sameDrainTerms(next, saved) {
+  return next.requestId === saved.requestId && next.address === saved.address &&
+    next.reviewedDebitSats === saved.reviewedDebitSats &&
+    next.forceClose?.channelId === saved.forceClose?.channelId &&
+    next.forceClose?.delayBlocks === saved.forceClose?.delayBlocks;
+}
+
 function keepDrain(next, previous) {
   if (!previous?.drain) return next;
-  if (!next.drain || previous.drain.revision > next.drain.revision) return clone(previous);
+  if (!next.drain || !sameDrainTerms(next.drain, previous.drain) ||
+      previous.drain.revision > next.drain.revision) return clone(previous);
   return next;
 }
 
@@ -2061,8 +2077,7 @@ export class WalletClient {
       try {
         const progress = drainRecord(await this._request(`/wallets/${encodeURIComponent(walletId)}/api/drain?requestId=${encodeURIComponent(saved.drain.requestId)}`));
         this._assertEpoch(epoch);
-        requires(progress.requestId === saved.drain.requestId && progress.address === saved.drain.address &&
-          progress.reviewedDebitSats === saved.drain.reviewedDebitSats,
+        requires(sameDrainTerms(progress, saved.drain),
           "The wallet returned another drain.", "INVALID_RESPONSE");
         await this._rememberDrain(walletId, progress);
       } catch { /* Retain the uncertain row until the host supplies its outcome. */ }
@@ -2166,6 +2181,8 @@ export class WalletClient {
           `${this.connection.walletId}:${payment.paymentHash}`,
         );
     const wallet = publicWallet(rec);
+    const candidates = channels.filter(channel => channel.forceCloseAvailable === true);
+    const forceCloseChannelId = candidates.length === 1 ? candidates[0].channelId : undefined;
     const reservations = channels.flatMap((channel) => {
       const reservation = publicReservation(channel.ffor);
       return reservation ? [{ channelId: text(channel.channelId), ...reservation }] : [];
@@ -2207,6 +2224,8 @@ export class WalletClient {
           : {}),
       },
       activity: rows,
+      ...(typeof forceCloseChannelId === "string" && /^[a-f0-9]{64}$/.test(forceCloseChannelId)
+        ? { forceCloseChannelId } : {}),
       ...(reportedReservations ? { offlineReservations: reservations } : {}),
       primary: {
         uri: text(rec.lfbw.primaryUri),
@@ -2283,7 +2302,7 @@ export class WalletClient {
   async prepareSend(input = {}) {
     return this._prepareSend(input, true);
   }
-  async prepareDrain({ address } = {}) {
+  async prepareDrain({ address, forceCloseChannelId } = {}) {
     const epoch = this._epoch;
     const [rec, config] = await Promise.all([this._record(), this.getConfig()]);
     this._assertEpoch(epoch);
@@ -2292,19 +2311,25 @@ export class WalletClient {
     requires(parsed.kind === "onchain", parsed.message || "Enter a Bitcoin address.", parsed.code || "INVALID_REQUEST");
     requires(parsed.amountSats == null, "Use an address without a requested amount to empty this wallet.", "FIXED_AMOUNT");
     const requestId = uid();
-    const progress = drainRecord(await this._post("/drain/quote", { requestId, address: parsed.address }, true));
+    requires(forceCloseChannelId === undefined ||
+      (typeof forceCloseChannelId === "string" && /^[a-f0-9]{64}$/.test(forceCloseChannelId)),
+      "Select a channel to force close.", "INVALID_PARAMS");
+    const mode = forceCloseChannelId === undefined ? {} : { forceCloseChannelId };
+    const progress = drainRecord(await this._post("/drain/quote", { requestId, address: parsed.address, ...mode }, true));
     this._assertEpoch(epoch);
-    requires(progress.requestId === requestId && progress.phase === "review" && progress.address === parsed.address && progress.expiresAt > this._now(),
+    requires(progress.forceClose?.channelId === forceCloseChannelId &&
+      progress.requestId === requestId && progress.phase === "review" && progress.address === parsed.address && progress.expiresAt > this._now(),
       "Review the wallet drain again.", "QUOTE_EXPIRED");
     const review = { id: progress.requestId, destination: progress.address,
       description: "Empty wallet to an address", amountSats: progress.amountSats,
       feeSats: progress.feeSats, feeLabel: "Estimated network fees", totalSats: progress.debitSats,
       route: "bitcoin", method: "drain", drain: progress, expiresAt: progress.expiresAt,
-      warnings: ["Your home channel closes cooperatively. Your primary must stay connected.",
+      warnings: [progress.forceClose ? "Force closing is irreversible. Keep this wallet until the delayed payment confirms." :
+        "Your home channel closes cooperatively. Your primary must stay connected.",
         "The final closing fee may change. Coins received after this review stay in your wallet.",
         "The next receive can open a new channel."] };
     this._sendReviews.set(review.id, { review: clone(review), walletId: this.connection.walletId,
-      path: "/drain/send", body: { requestId: review.id } });
+      path: "/drain/send", body: { requestId: review.id, ...mode } });
     return review;
   }
   async getDrain(requestId) {
@@ -2332,8 +2357,7 @@ export class WalletClient {
     const ledger = await this._ledgerFor(walletId);
     const id = `drain:${progress.requestId}`;
     const previous = ledger.get(id);
-    if (previous?.drain) requires(progress.address === previous.drain.address &&
-      progress.reviewedDebitSats === previous.drain.reviewedDebitSats,
+    if (previous?.drain) requires(sameDrainTerms(progress, previous.drain),
       "The wallet returned different drain terms.", "INVALID_RESPONSE");
     const update = (row) => ({ ...row, drain: progress, status: drainStatus(progress.phase),
       amountSats: progress.amountSats, feeSats: progress.feeSats,
@@ -2347,8 +2371,7 @@ export class WalletClient {
     const base = `/wallets/${encodeURIComponent(held.walletId)}/api`;
     const validate = (value) => {
       const next = drainRecord(value);
-      requires(next.requestId === review.id && next.address === review.destination &&
-        next.reviewedDebitSats === review.drain.reviewedDebitSats,
+      requires(sameDrainTerms(next, review.drain),
         "The wallet did not confirm this drain. Check Activity.", "INVALID_RESPONSE");
       return next;
     };
