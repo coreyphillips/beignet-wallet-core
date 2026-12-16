@@ -196,6 +196,7 @@ export interface WalletSnapshot {
     reservedInboundSats?: number;
     unresolvedOfflineSlots?: number;
   };
+  forceCloseChannelId?: string;
   offlineReservations?: OfflineReservation[];
   activity: Activity[];
   primary: {
@@ -258,6 +259,12 @@ export interface PayAllAmounts {
   remainderMsat: string;
 }
 export interface DrainProgress {
+  forceClose?: {
+    channelId: string;
+    delayBlocks: number;
+    confirmationHeight: number;
+    claimConfirmed: boolean;
+  };
   /** Monotonic coordinator revision, including reorg updates. */
   revision: number;
   requestId: string;
@@ -278,7 +285,7 @@ export interface DrainProgress {
   startedAt?: number;
   residualSats?: number;
 }
-export interface DrainInput { address: string; }
+export interface DrainInput { address: string; forceCloseChannelId?: string; }
 export interface SendReview {
   id: string;
   destination: string;

@@ -5814,6 +5814,78 @@ function drainFixture(overrides = {}, options = {}) {
   return { ...f, base, get progress() { return progress; }, set progress(next) { progress = next; } };
 }
 
+const offlineChannelId = 'aa'.repeat(32);
+const forceDetails = {channelId: offlineChannelId, delayBlocks: 144, confirmationHeight: 0, claimConfirmed: false};
+const forceInput = {address: ADDRESS, forceCloseChannelId: offlineChannelId};
+
+test('only one explicitly eligible channel offers a manual force close', async () => {
+  const home = {...channel, channelId: offlineChannelId, forceCloseAvailable: true};
+  for (const channels of [[channel], [home, home], [{...home, channelId: 'unknown'}]]) {
+    assert.equal((await drainFixture({'/channels': channels}).client.snapshot()).forceCloseChannelId, undefined);
+  }
+  const f = drainFixture({'/channels': [home]});
+  assert.equal((await f.client.snapshot()).forceCloseChannelId, offlineChannelId);
+  const review = await f.client.prepareDrain({address: ADDRESS});
+  await f.client.send(review);
+  for (const call of f.calls.filter(c => c.path.startsWith('/drain/')))
+    assert.equal(Object.hasOwn(call.body, 'forceCloseChannelId'), false);
+});
+
+test('force close binds the channel to review and send and restores all four transactions', async () => {
+  let saved = [];
+  const store = {load: () => saved, save: (_id, rows) => {saved = structuredClone(rows);}};
+  const f = drainFixture({
+    '/drain/quote': ({requestId, address, forceCloseChannelId}) => {
+      assert.equal(forceCloseChannelId, offlineChannelId);
+      return f.progress = {...f.base(requestId, address), forceClose: forceDetails};
+    },
+    '/drain/send': body => {
+      assert.deepEqual(body, {requestId: f.progress.requestId, forceCloseChannelId: offlineChannelId});
+      return f.progress = {...f.progress, revision: 2, phase: 'pending',
+        forceClose: {...forceDetails, confirmationHeight: 80, claimConfirmed: true},
+        txids: ['aa', 'bb', 'cc', 'dd'].map(byte => byte.repeat(32))};
+    }
+  }, {store});
+  const review = await f.client.prepareDrain(forceInput);
+  assert.deepEqual(review.drain.forceClose, forceDetails);
+  assert.match(review.warnings[0], /irreversible/);
+  const sent = await f.client.send(review);
+  assert.equal(sent.drain.txids.length, 4);
+  const next = drainFixture({}, {store});
+  const restored = (await next.client.snapshot()).activity.find(row => row.drain);
+  assert.deepEqual(restored.drain.forceClose, f.progress.forceClose);
+  assert.deepEqual(restored.drain.txids, f.progress.txids);
+  f.progress = {...f.progress, revision: 3, forceClose: {...forceDetails, delayBlocks: 18}};
+  await assert.rejects(f.client.getDrain(review.id), {code: 'INVALID_RESPONSE'});
+});
+
+test('a quote cannot switch the requested close mode, channel or delay', async () => {
+  for (const forceClose of [undefined, {...forceDetails, channelId: 'bb'.repeat(32)},
+    {...forceDetails, channelId: [offlineChannelId]}, {...forceDetails, delayBlocks: 0},
+    {...forceDetails, delayBlocks: 65536}, {...forceDetails, claimConfirmed: 'false'}, forceDetails]) {
+    const f = drainFixture({'/drain/quote': ({requestId, address}) => ({...f.base(requestId, address), forceClose})});
+    await assert.rejects(f.client.prepareDrain(forceClose === forceDetails ? {address: ADDRESS} : forceInput));
+    assert.equal(f.calls.some(call => call.path === '/drain/send'), false);
+  }
+});
+
+test('a lost force close reply cannot be resolved with a cooperative response', async () => {
+  let saved = [];
+  const store = {load: () => saved, save: (_id, rows) => {saved = structuredClone(rows);}};
+  const f = drainFixture({
+    '/drain/quote': ({requestId, address}) => (f.progress = {...f.base(requestId, address), forceClose: forceDetails}),
+    '/drain/send': new Error('offline'),
+    '/drain': () => ({...f.progress, phase: 'closing', forceClose: undefined})
+  }, {store});
+  const review = await f.client.prepareDrain(forceInput);
+  assert.equal((await f.client.send(review)).status, 'uncertain');
+  const next = drainFixture({'/drain': () => ({...f.progress, phase: 'closing', forceClose: undefined})}, {store});
+  const restored = (await next.client.snapshot()).activity.find(row => row.drain);
+  assert.equal(restored.status, 'uncertain');
+  assert.deepEqual(restored.drain.forceClose, forceDetails);
+  assert.equal(next.calls.some(call => call.path === '/drain/send'), false);
+});
+
 test('drain review binds both components and a destination without starting the drain', async () => {
   const f = drainFixture();
   const before = (await f.client.snapshot()).balance;
