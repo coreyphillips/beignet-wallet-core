@@ -1,5 +1,9 @@
 # Beignet wallet core
 
+Try the [Lightning-first wallet example](examples/README.md) with `node examples/lightning-first.js`. It runs entirely in memory and needs no install, credentials or funds.
+
+The [@beignet/sdk implementation plan](docs/sdk/README.md) covers the proposed public API, Chicory migration and [acceptance tests](docs/sdk/PARITY.md).
+
 Dependency-free ES modules shared by the native and web apps (the package is `private`; Chicory and the web app pin it by git commit, `github:coreyphillips/beignet-wallet-core#<commit>`, not by an npm name). In host mode, the host holds keys and runs Beignet. In embedded mode, the local portable engine owns keys and runs inside the device or browser worker. This package supplies the same wallet interface for both modes; it never changes an embedded request into a host request. See [CONTRACT.md](CONTRACT.md) for the UI contract.
 
 ```js
