@@ -1,0 +1,20 @@
+{
+  "compilerOptions": {
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "target": "ES2022",
+    "strict": true,
+    "skipLibCheck": true,
+    "verbatimModuleSyntax": true,
+    "declaration": true,
+    "noEmitOnError": true,
+    "rootDir": "src",
+    "outDir": "dist",
+    "paths": {
+      "@beignet/sdk": ["../sdk/dist/index.d.ts"],
+      "@beignet/sdk/portable": ["../sdk/dist/portable.d.ts"]
+    },
+    "types": []
+  },
+  "include": ["src/*.ts"]
+}

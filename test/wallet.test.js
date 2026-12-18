@@ -913,6 +913,18 @@ test("the demo prices an address at the rate given, reports its estimates, and s
   assert.equal(sent.feeSats, 466);
 });
 
+test("the engine refusing Lightning after prior funding does not create a contradictory failed payment", async () => {
+  const { client, calls } = fixture({
+    "/invoice/pay-safe": { response: result({ ok: false, error: {
+      code: "DUPLICATE_PAYMENT", message: "Already submitted for direct funding.",
+    } }, 409) },
+  });
+  const review = await client.prepareSend({ request: INVOICE });
+  await assert.rejects(client.send(review), { code: "DUPLICATE_PAYMENT" });
+  assert.equal(calls.filter(c => c.path === "/invoice/pay-safe").length, 1);
+  assert.equal((await client.snapshot()).activity.some(row => row.paymentHash === HASH), false);
+});
+
 test("a lost payment response is uncertain, recorded locally, never retried or paid on another route", async () => {
   const { client, calls } = fixture({
     "/invoice/pay-safe": new Error("connection lost"),

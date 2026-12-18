@@ -1,0 +1,28 @@
+{
+  "name": "@beignet/sdk",
+  "version": "0.1.0-alpha.1",
+  "description": "Lightning-first Bitcoin wallets for JavaScript and TypeScript",
+  "type": "module",
+  "license": "MIT",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" },
+    "./demo": { "types": "./dist/demo.d.ts", "default": "./dist/demo.js" },
+    "./paired": { "types": "./dist/paired.d.ts", "default": "./dist/paired.js" },
+    "./portable": { "types": "./dist/portable.d.ts", "default": "./dist/portable.js" },
+    "./react": { "types": "./dist/react.d.ts", "default": "./dist/react.js" },
+    "./package.json": "./package.json"
+  },
+  "files": ["dist/", "examples/", "README.md", "PAIRED.md", "LICENSE"],
+  "peerDependencies": { "react": ">=18" },
+  "peerDependenciesMeta": { "react": { "optional": true } },
+  "scripts": {
+    "build": "node scripts/stage.mjs && tsc -p tsconfig.json",
+    "prepack": "npm run build",
+    "verify": "node scripts/verify-package.mjs",
+    "test": "npm run build && node --test test/*.test.mjs && tsc -p test/tsconfig.json",
+    "test:regtest": "npm run build && node scripts/regtest.mjs",
+    "demo": "node examples/coffee.mjs"
+  }
+}

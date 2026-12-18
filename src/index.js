@@ -3022,6 +3022,12 @@ export class WalletClient {
             : "The payment result is unknown. Check Activity before sending again.",
       };
     } catch (error) {
+      // The engine found an earlier direct-funding submission for this invoice.
+      // This attempt never left the wallet. Do not record a conflicting failure.
+      if (held.paymentHash && error?.code === "DUPLICATE_PAYMENT") {
+        this._paymentLocks.delete(`${held.walletId}:${held.paymentHash}`);
+        throw new WalletError("This invoice was already submitted. Check Activity.", "DUPLICATE_PAYMENT");
+      }
       if (held.review.max && error?.code === "PAY_ALL_REVIEW_EXPIRED") {
         this._paymentLocks.delete(`${held.walletId}:${held.paymentHash}`);
         throw new WalletError("The available balance changed. Review this max payment again.", "QUOTE_EXPIRED");

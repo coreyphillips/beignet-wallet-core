@@ -14,6 +14,11 @@
     }
   },
   "scripts": {
+    "build:sdk": "npm --prefix packages/sdk run build",
+    "test:sdk": "npm --prefix packages/sdk test",
+    "verify:sdk": "npm --prefix packages/sdk run verify",
+    "pack:sdk": "cd packages/sdk && npm pack",
+    "demo:sdk": "npm run build:sdk && node packages/sdk/examples/coffee.mjs",
     "test": "node --test test/*.test.js",
     "typecheck": "tsc --noEmit -p tsconfig.json"
   },
