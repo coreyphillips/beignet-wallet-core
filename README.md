@@ -1,5 +1,42 @@
 # Beignet wallet core
 
+## Build an app with the SDK
+
+The [`@beignet/sdk` alpha](packages/sdk/README.md) provides a typed wallet session, payments, activity, recovery and primary management. Try the [public demo](packages/sdk/examples/coffee.mjs), [React Native device adapter](packages/sdk-react-native/README.md) or [paired controller](packages/sdk/PAIRED.md). Install the local tarballs in a separate app. No dependency on this source checkout is needed there.
+
+### Build from source
+
+Use Node.js 24. From this repository root, check out the matching [portable engine](https://github.com/coreyphillips/beignet-portable-engine) into a new sibling directory. If you already have a checkout, point `BEIGNET_PORTABLE_ENGINE_DIR` at a separate copy on the revision in [engine.json](packages/sdk/engine.json). The build checks the bundle and declaration hashes. The engine revision includes the [unified payment guard](https://github.com/coreyphillips/beignet-portable-engine/pull/76).
+
+```sh
+git clone https://github.com/coreyphillips/beignet-portable-engine.git ../beignet-portable-engine
+git -C ../beignet-portable-engine checkout --detach 231fbc5e94b835b572ae5d9dfffdc0eb815c47b1
+npm --prefix ../beignet-portable-engine ci --ignore-scripts
+npm --prefix ../beignet-portable-engine run build
+npm ci
+npm run demo:sdk
+npm run test:sdk
+npm run verify:sdk
+```
+
+`verify:sdk` builds `packages/sdk/beignet-sdk-0.1.0-alpha.1.tgz` and installs it offline in an empty project. It checks the exports, strict TypeScript, both confirmation choices and disconnected regtest recovery. To build the tarball alone run `npm run pack:sdk`. Run `npm test` and `npm run typecheck` for the core client.
+
+For a funded integration test, run `npm --prefix packages/sdk run test:regtest` with sibling builds in `../beignet` and `../beignet-portable-engine`. It needs local Docker over a Unix socket and cached `btcpayserver/bitcoin:31.0` and `getumbrel/electrs:v0.10.10` images. It starts a fresh isolated regtest chain, mines test coins, opens a channel from a disposable primary, exercises both directions of Lightning, reopens the wallet and checks that the invoice stays paid. It then verifies an address payment against the confirmed Bitcoin output. It cleans up the containers and test vault at exit. It never selects a running wallet.
+
+To build the optional React Native package from source, first build the SDK tarball. From `packages/sdk-react-native` run the following, using installed peers that match your app.
+
+```sh
+npm install --no-save --package-lock=false ../sdk/beignet-sdk-0.1.0-alpha.1.tgz
+npm test
+npm pack
+```
+
+See the [design and future migration plan](docs/sdk/README.md) and [acceptance matrix](docs/sdk/PARITY.md) for the remaining qualification work. The SDK is a separate alpha. Chicory still uses its existing packages.
+
+## Existing wallet-core interface
+
+Try the [Lightning-first wallet example](examples/README.md) with `node examples/lightning-first.js`. It runs entirely in memory and needs no install, credentials or funds.
+
 Dependency-free ES modules shared by the native and web apps (the package is `private`; Chicory and the web app pin it by git commit, `github:coreyphillips/beignet-wallet-core#<commit>`, not by an npm name). In host mode, the host holds keys and runs Beignet. In embedded mode, the local portable engine owns keys and runs inside the device or browser worker. This package supplies the same wallet interface for both modes; it never changes an embedded request into a host request. See [CONTRACT.md](CONTRACT.md) for the UI contract.
 
 ```js

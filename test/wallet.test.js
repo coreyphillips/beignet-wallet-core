@@ -913,6 +913,18 @@ test("the demo prices an address at the rate given, reports its estimates, and s
   assert.equal(sent.feeSats, 466);
 });
 
+test("the engine refusing Lightning after prior funding does not create a contradictory failed payment", async () => {
+  const { client, calls } = fixture({
+    "/invoice/pay-safe": { response: result({ ok: false, error: {
+      code: "DUPLICATE_PAYMENT", message: "Already submitted for direct funding.",
+    } }, 409) },
+  });
+  const review = await client.prepareSend({ request: INVOICE });
+  await assert.rejects(client.send(review), { code: "DUPLICATE_PAYMENT" });
+  assert.equal(calls.filter(c => c.path === "/invoice/pay-safe").length, 1);
+  assert.equal((await client.snapshot()).activity.some(row => row.paymentHash === HASH), false);
+});
+
 test("a lost payment response is uncertain, recorded locally, never retried or paid on another route", async () => {
   const { client, calls } = fixture({
     "/invoice/pay-safe": new Error("connection lost"),
@@ -4578,6 +4590,92 @@ const FUNDING_URI = () =>
   })}`;
 const CONFIRMED_COIN = [{ height: 800000, valueSats: 30000 }];
 
+const unifiedFunding = (overrides) => embeddedFixture({
+  "/utxos": CONFIRMED_COIN,
+  "/liquidity": { sendableSats: 0 },
+  ...overrides,
+});
+
+test("P06 direct funding checks the invoice before review and again before dispatch", async () => {
+  const request = `${FUNDING_URI()}&lightning=${INVOICE}`;
+  const error = Object.assign(new Error("lookup failed"), { code: "STORAGE_ERROR" });
+  let payment = error;
+  const { client, calls } = unifiedFunding({
+    "/payment": () => payment,
+    "/direct-funding/send": { status: "pending" },
+  });
+  await assert.rejects(client.prepareSend({ request }), { code: "STORAGE_ERROR" });
+  for (const status of ["PENDING", "COMPLETED", "UNKNOWN"]) {
+    payment = { status };
+    await assert.rejects(client.prepareSend({ request }), { code: "ALREADY_SUBMITTED" });
+  }
+  payment = { status: "FAILED" };
+  const review = await client.prepareSend({ request });
+  payment = { status: "PENDING" };
+  await assert.rejects(client.send(review), { code: "DUPLICATE_PAYMENT" });
+  assert.ok(!calls.some(c => c.path === "/direct-funding/send"));
+  payment = { status: "FAILED" };
+  assert.equal((await client.send(review)).status, "pending");
+  assert.ok(calls.filter(c => c.path === "/payment").every(c => c.query === `?paymentHash=${HASH}`));
+  assert.equal(calls.find(c => c.path === "/direct-funding/send").body.paymentHash, HASH);
+});
+
+test("P06 an engine refusal for a still-live Lightning payment never offers the address", async () => {
+  const request = `${FUNDING_URI()}&lightning=${INVOICE}`;
+  let live = true;
+  const { client, calls } = unifiedFunding({
+    "/payment": { status: "FAILED" },
+    "/direct-funding/send": () => live
+      ? Object.assign(new Error("Still in flight"), { code: "DUPLICATE_PAYMENT" })
+      : { status: "completed" },
+  });
+  await assert.rejects(client.send(await client.prepareSend({ request })), { code: "DUPLICATE_PAYMENT" });
+  live = false;
+  const again = await client.prepareSend({ request });
+  assert.equal(again.method, "direct-funding");
+  assert.equal((await client.send(again)).status, "completed");
+  assert.ok(!calls.some(c => c.path === "/channel/splice-out"));
+});
+
+test("P06 a failed funding cannot release a pending Lightning payment's lock", async () => {
+  let sendableSats = 50000;
+  let finish;
+  const { client } = unifiedFunding({
+    "/liquidity": () => ({ sendableSats }),
+    "/invoice/pay-safe": { status: "PENDING", paymentHash: HASH },
+    "/direct-funding/send": () => new Promise(resolve => { finish = resolve; }),
+  });
+  const request = `${FUNDING_URI()}&lightning=${INVOICE}`;
+  const lightning = await client.prepareSend({ request });
+  sendableSats = 0;
+  const funding = client.send(await client.prepareSend({ request }));
+  await new Promise(setImmediate);
+  assert.equal((await client.send(lightning)).status, "pending");
+  finish({ status: "failed" });
+  assert.equal((await funding).status, "failed");
+  await assert.rejects(client.prepareSend({ request }), { code: "ALREADY_SUBMITTED" });
+});
+
+test("P07 lost or ambiguous embedded funding replies keep the envelope held", async () => {
+  for (const reply of [
+    new Error("disk I/O error"),
+    Object.assign(new Error("reply lost"), { code: "RESULT_UNCERTAIN" }),
+    Object.assign(new Error("worker stopped"), { code: "NETWORK_ERROR" }),
+    { status: "uncertain" }, { status: "unknown" }, null,
+  ]) {
+    const { client, calls } = unifiedFunding({ "/direct-funding/send": () => reply });
+    const request = FUNDING_URI();
+    const sent = await client.send(await client.prepareSend({ request }));
+    assert.equal(sent.status, "uncertain");
+    assert.match(sent.message, /Check Activity/);
+    const again = await client.prepareSend({ request });
+    assert.equal(again.method, "direct-funding");
+    await assert.rejects(client.send(again), { code: "ALREADY_SUBMITTED" });
+    assert.equal(calls.filter(c => c.path === "/direct-funding/send").length, 1);
+    assert.ok(!calls.some(c => c.path === "/channel/splice-out"));
+  }
+});
+
 test("a request with a direct-funding envelope is paid as direct funding when a confirmed coin covers it", async () => {
   const { client, calls } = embeddedFixture({
     "/utxos": CONFIRMED_COIN,
@@ -6450,6 +6548,49 @@ test("the engine's composite sends are one sent row each in Activity, in place o
   assert.equal(rows[0].status, "completed");
   assert.equal(rows[0].amountSats, 450000);
   assert.deepEqual(rows[0].channelSend, { kind: "composite", id: "q1", stage: "LOCKED" });
+});
+
+test("P08 composite identity survives restart and failed records cannot revive on pruning", async () => {
+  for (const dropped of [false, true]) {
+    const store = memoryStore();
+    const id = "durable-record";
+    const txid = "ef".repeat(32);
+    const send = { id: "quote", compositeId: id, kind: "composite", stage: "NEGOTIATING",
+      address: ADDRESS, amountSats: 450000, feeSats: 900, startedAt: NOW };
+    let records = [send];
+    let transactions = [];
+    const reader = () => embeddedFixture(rankedOverrides({
+      "/channel/splice-quote": { feeSats: 225, maxAmountSats: 280000 },
+      "/channel-send/quote": { ...send, quoteId: send.id, channels: [channel, channel2] },
+      "/channel-send/execute": send,
+      "/channel-send/list": () => records,
+      "/transactions": () => transactions,
+    }), { store }).client;
+    const client = reader();
+    const result = await client.send(await client.prepareSend({ request: ADDRESS, amountSats: send.amountSats }));
+    assert.equal(result.channelSend.id, id);
+    const rows = async (wallet = client) =>
+      (await wallet.snapshot()).activity.map(r => [r.id, r.status, !!r.dropped]);
+    const key = `channel-send:${id}`;
+    assert.deepEqual(await rows(), [[key, "pending", false]]);
+    records = [{ ...send, id }];
+    assert.deepEqual(await rows(), [[key, "pending", false]]);
+    assert.deepEqual(await rows(reader()), [[key, "pending", false]]);
+    if (dropped) {
+      records = [{ ...send, id, txid, stage: "LOCKED" }];
+      transactions = [{ txid, type: "sent", valueSats: -450900, confirmed: false, timestamp: NOW / 1000 }];
+      assert.deepEqual(await rows(), [[key, "completed", false]]);
+      transactions[0].dropped = true;
+    } else {
+      records = [{ ...send, id, stage: "ABORTED" }];
+    }
+    assert.deepEqual(await rows(), [[key, "failed", dropped]]);
+    records = [];
+    if (dropped) assert.deepEqual(await rows(), [[`transaction:${txid}`, "failed", true]]);
+    transactions = [];
+    assert.deepEqual(await rows(), []);
+    assert.deepEqual(await rows(reader()), []);
+  }
 });
 
 test("diagnostics name every ranked primary's connection and each channel's peer rank", async () => {

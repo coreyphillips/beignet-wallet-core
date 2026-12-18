@@ -449,7 +449,15 @@ export interface HostConfig {
     }
   >;
   torAvailable: boolean;
+  /** The current transport can dial an Iroh primary. */
+  irohAvailable?: boolean;
+  /** The current transport can dial a Porch primary. */
+  porchPrimaryAvailable?: boolean;
   lfbwAvailable: boolean;
+  /** Eligible pending deposits can fund a first channel that waits for confirmation. */
+  earlyChannelFundingAvailable?: boolean;
+  /** Direct funding checks the invoice at admission and preserves uncertain outcomes after signing. */
+  directFundingPaymentGuardAvailable?: boolean;
   offlineReceiveAvailable?: boolean;
   concurrentOfflineReceiveAvailable?: boolean;
   jitQuoteAvailable?: boolean;
@@ -686,6 +694,11 @@ export const LIGHTNING_FEE_HEADROOM_SATS: number;
 /** The highest fee rate a splice takes, in sats per virtual byte. */
 export const MAX_FEE_RATE: number;
 export function parseSats(input: string | number): number;
+export function bech32Decode(
+  str: string,
+  options?: { maxLength?: number },
+): { ok: true; hrp: string; data: number[]; encoding: "bech32" | "bech32m" }
+  | { ok: false; code: string };
 export function formatSats(input: number): string;
 export function validatePrimaryUri(input: string): string;
 export function normalizeConnection(connection: Connection): Connection;
