@@ -305,6 +305,8 @@ export interface FundingHold {
    * engine has not said how much is held, which is not 0.
    */
   sats?: number;
+  /** Money on chain stays there meanwhile, since no other channel with a primary takes it in. */
+  staysOnChain?: true;
   /** The engine has no record of the cancelled transfer, so `sats` still includes it. */
   includesCancelled?: true;
   /** What was cancelled: "transfer" where nothing says which way it went, and no amount where nobody knows it. */
@@ -322,9 +324,10 @@ export interface FundingHold {
     /**
      * Why the engine refuses the close: payments were made in the channel since,
      * it kept no signature from before the transfer, an earlier transfer has yet
-     * to confirm, the coins the close would spend are gone, or something else.
+     * to confirm, the coins the close would spend are gone, nobody has confirmed
+     * the channel's last state since a restore or a fault, or something else.
      */
-    blockedBy?: "used-since" | "not-kept" | "earlier-unconfirmed" | "spent" | "other";
+    blockedBy?: "used-since" | "not-kept" | "earlier-unconfirmed" | "spent" | "unproven" | "other";
     /** The cancelled transaction, and the one that spent its coins. */
     txid: string;
     conflictTxid: string;
