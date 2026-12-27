@@ -219,7 +219,7 @@ export class AssetModule {
     if (stopped) return stopped;
     const quoteId = this.newId("5d");
     const expiresAt = Math.min(this.clock.now + this.holds, this.endOf(invoice));
-    this.quotes.set(quoteId, { paymentHash, description, msat, expiresAt });
+    this.quotes.set(quoteId, { assetId: this.unit.assetId, paymentHash, description, msat, expiresAt });
     return {
       quoteId, paymentHash, assetId: this.unit.assetId, amountUnits: String(units), feeUnits: String(fee), totalUnits: String(total),
       sats: Number(roundedUp(msat, 1000n)), carrierSats: 354, expiresAt,
@@ -234,6 +234,7 @@ export class AssetModule {
     const { units, fee, total } = this.cost(msat);
     const stopped = this.stopped(paymentHash, total, true);
     if (stopped) return stopped;
+    if (quote.assetId !== this.unit.assetId) return said("NO_CHANNEL");
     if (total > BigInt(maxUnits)) return said("QUOTE_CHANGED");
     const row = this.add({
       id: quoteId, quoteId, kind: "send", phase: "failed", units: String(units), feeUnits: String(fee),
@@ -287,6 +288,7 @@ export class AssetModule {
     if (!this.asked(quoteId)) {
       const quote = this.quotes.get(quoteId);
       if (!quote || this.clock.now >= quote.expiresAt) return said("QUOTE_EXPIRED", 410);
+      if (quote.assetId !== this.unit.assetId) return said("NO_CHANNEL");
       // The invoice ends with its price.
       const expiry = Math.floor((quote.expiresAt - this.clock.now) / 1000);
       const { paymentHash } = this.invoice({ msat: quote.msat, description, expiry, own: true });
