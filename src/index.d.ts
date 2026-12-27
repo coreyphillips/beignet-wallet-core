@@ -222,7 +222,8 @@ export interface Activity {
    * Set, with status `failed`, on an on-chain transaction the engine reports
    * as dropped: unconfirmed and gone from its server, because it was
    * replaced, a conflicting spend of its inputs confirmed, or the mempool
-   * evicted it. It will not confirm and is not in the balance.
+   * evicted it. It will not confirm and is not in the balance. Also on a
+   * payment that funded the channel directly and was cancelled the same way.
    */
   dropped?: true;
   receiveRequest?: ReceiveRequestDetails;
@@ -289,6 +290,41 @@ export interface AddPrimaryInput {
   /** 1-based rank to insert at; the default is last. */
   rank?: number;
 }
+/**
+ * A channel that takes no payments because a transfer it had taken in before it
+ * confirmed was cancelled, or may be: its coins were spent elsewhere. An open
+ * channel only; one that is closing is in `balance.pending`.
+ */
+export interface FundingHold {
+  /** "checking" until the other spend is final, which takes six confirmations. */
+  state: "held" | "checking";
+  /** The money in it. Held, it is `balance.heldSats` and in no other part of the balance. Being checked, it is still counted as before. */
+  sats: number;
+  /** The engine has no record of the cancelled transfer, so `sats` still includes it. */
+  includesCancelled?: true;
+  /** What was cancelled: "transfer" where nothing says which way it went, and no amount where nobody knows it. */
+  cancelled: { kind: "deposit" | "payment" | "transfer"; sats?: number };
+  /** Held only: "close" when a force close gets the money back, "none" when the engine would refuse it now. */
+  exit?: "close" | "none";
+  channels: Array<{
+    channelId: string;
+    state: "held" | "checking";
+    exit?: "close" | "none";
+    /**
+     * Why the engine refuses the close: payments were made in the channel since,
+     * it kept no signature from before the transfer, an earlier transfer has yet
+     * to confirm, the coins the close would spend are gone, or something else.
+     */
+    blockedBy?: "used-since" | "not-kept" | "earlier-unconfirmed" | "spent" | "other";
+    /** The cancelled transaction, and the one that spent its coins. */
+    txid: string;
+    conflictTxid: string;
+    /** Being checked only: confirmations of `conflictTxid`, 1 to 5. */
+    confirmations?: number;
+    /** Payments that stay open until the hold ends. */
+    paymentsUnderWay?: number;
+  }>;
+}
 export interface WalletSnapshot {
   wallet: WalletRecord;
   balance: {
@@ -314,6 +350,8 @@ export interface WalletSnapshot {
       /** Held up and needing recovery attention. */
       erroredSats: number;
     };
+    /** On hold after a cancelled transfer, see `fundingHold`. In `totalSats`, and in neither `availableSats` nor `pendingSats`. Absent for none. */
+    heldSats?: number;
     receivableSats: number;
     /**
      * The most an offline receive can take right now, 0 when no channel can
@@ -325,6 +363,8 @@ export interface WalletSnapshot {
     unresolvedOfflineSlots?: number;
   };
   forceCloseChannelId?: string;
+  /** Absent when no channel is on hold or being checked. */
+  fundingHold?: FundingHold;
   offlineReservations?: OfflineReservation[];
   activity: Activity[];
   primary: {

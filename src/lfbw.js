@@ -10,6 +10,8 @@
  * apart, so every card reads them the same way.
  */
 
+import { holdState, onHold } from './funding-hold.js';
+
 // The manager moves confirmed on-chain funds into the home channel at or
 // above this (manager/server/lfbw.js CHANNELIZE_FLOOR_SATS).
 export const CHANNELIZE_FLOOR_SATS = 25000;
@@ -204,6 +206,7 @@ export function channelizeNote(status, now = Date.now()) {
 	}
 	const waiting = last && last.action === 'wait' ? last.reason : null;
 	if (waiting === 'splicing' || waiting === 'channel-pending') {
+		if (status.hold) return `${n} sats confirmed. They stay on chain while your channel is ${status.hold === 'held' ? 'on hold' : 'being checked'}.`;
 		return `${n} sats confirmed. They move once the current transfer confirms.`;
 	}
 	// Nothing moves while any deposit is unconfirmed, since its sender can
@@ -232,7 +235,9 @@ export function lfbwStatus({ rec, info, balance, liquidity, channels, utxos, pee
 	const primaries = primaryKeys(lf);
 	const withPrimary = primaryChannels(channels, primaries);
 	const home = homeChannel(channels, primaries);
-	const pendingChannels = withPrimary.filter((c) => !usable(c));
+	// A channel on hold after a cancelled transfer is not one that will confirm.
+	const hold = holdState(withPrimary);
+	const pendingChannels = withPrimary.filter((c) => !usable(c) && !onHold(c));
 
 	const onchain = balance ? balance.onchain || 0 : (info && info.onchainBalanceSats) || 0;
 	const unconfirmed = (utxos || []).filter((u) => !u.height || u.height <= 0).reduce((s, u) => s + (u.valueSats || 0), 0);
@@ -267,7 +272,7 @@ export function lfbwStatus({ rec, info, balance, liquidity, channels, utxos, pee
 		if (unconfirmed > 0) {
 			notes.push(`${fmt(unconfirmed)} sats arriving. Available after confirmation.`);
 		}
-		const moving = channelizeNote({ confirmedOnchain, unconfirmed, feeWait, lastChannelize: last });
+		const moving = channelizeNote({ confirmedOnchain, unconfirmed, feeWait, lastChannelize: last, hold });
 		if (moving) notes.push(moving);
 		if (openingSats > 0) {
 			notes.push(`${fmt(openingSats)} sats in a transfer still confirming.`);
@@ -282,7 +287,7 @@ export function lfbwStatus({ rec, info, balance, liquidity, channels, utxos, pee
 		// A stranger's coin spent elsewhere before its splice confirmed
 		// (beignet #760): the engine and the primary put the channel back on
 		// its previous funding. Nothing of the wallet's is lost either way.
-		const splice = lf.lastSplice || null;
+		const splice = hold ? null : lf.lastSplice || null;
 		if (splice && splice.state === 'conflicted') {
 			notes.push("A payer's funding was spent elsewhere. Your balance is being restored. Nothing of yours is lost.");
 		} else if (splice && splice.state === 'reverted' && Date.now() - (splice.at || 0) < REVERT_NOTE_MS) {
@@ -307,6 +312,7 @@ export function lfbwStatus({ rec, info, balance, liquidity, channels, utxos, pee
 		primaryPubkey,
 		home,
 		pendingChannels,
+		hold,
 		channels: withPrimary,
 		previousPrimary,
 		previousChannels,
