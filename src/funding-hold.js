@@ -47,12 +47,28 @@ function cancelledFundings(channel) {
   return at < 0 ? [spliceTxid] : fundings.slice(at).filter(Boolean);
 }
 
-/** What was cancelled: by what it had moved, else by the payer's receipt, else only that it moved something. */
-function cancelledTransfer(channels, movedSats, receipts) {
-  if (movedSats) return { kind: movedSats > 0 ? "deposit" : "payment", sats: Math.abs(movedSats) };
+/**
+ * What the one cancelled transaction had moved, or 0 where the balance cannot
+ * tell: several of them were cancelled, or the engine's figure is missing or
+ * still counts it. Each row is rounded down by itself, so less than a sat for
+ * each channel is no movement.
+ */
+function movedSats(held, liveSats, heldSats, includesCancelled) {
+  if (heldSats === undefined || includesCancelled) return 0;
+  if (new Set(held.flatMap(cancelledFundings)).size > 1) return 0;
+  return Math.abs(liveSats - heldSats) < held.length ? 0 : liveSats - heldSats;
+}
+
+/**
+ * What was cancelled: by what it had moved, else by the payer's receipt, else
+ * only that it moved something. The engine's figure stops at 0, where it says
+ * that something came in but not how much.
+ */
+function cancelledTransfer(channels, moved, heldSats, receipts) {
+  if (moved && heldSats > 0) return { kind: moved > 0 ? "deposit" : "payment", sats: Math.abs(moved) };
   const txids = new Set(channels.flatMap(cancelledFundings));
   const deposits = [...(receipts?.values() ?? [])].filter((r) => r.status !== "REVERTED" && txids.has(r.fundingTxid));
-  if (deposits.length === 0) return { kind: "transfer" };
+  if (deposits.length === 0) return { kind: moved ? "deposit" : "transfer" };
   const known = deposits.every((r) => r.amountSats > 0);
   return { kind: "deposit", ...(known ? { sats: deposits.reduce((sum, r) => sum + r.amountSats, 0) } : {}) };
 }
@@ -69,14 +85,17 @@ export function readFundingHold({ channels, balance, receipts }) {
   const rows = held.length > 0 ? held : checked;
   const liveSats = rows.reduce((sum, c) => sum + (c.localBalanceSats || 0), 0);
   // The engine counts what was there before the transfer. For one that it took
-  // in without a record it can only count the channel as it is.
+  // in without a record it can only count the channel as it is. A balance read
+  // before the hold came has no such figure, and that is not a figure of 0.
   const includesCancelled = held.length > 0 && balance?.conflictedIncludesSplice === true;
-  const sats = held.length > 0 ? balance?.conflictedSats ?? 0 : liveSats;
+  const heldSats = Number.isSafeInteger(balance?.conflictedSats) ? balance.conflictedSats : undefined;
+  const sats = held.length > 0 ? heldSats : liveSats;
+  const moved = held.length > 0 ? movedSats(held, liveSats, heldSats, includesCancelled) : 0;
   return {
     state: held.length > 0 ? "held" : "checking",
-    sats,
+    ...(sats === undefined ? {} : { sats }),
     ...(includesCancelled ? { includesCancelled: true } : {}),
-    cancelled: cancelledTransfer(rows, held.length > 0 && !includesCancelled ? liveSats - sats : 0, receipts),
+    cancelled: cancelledTransfer(rows, moved, heldSats, receipts),
     ...(held.length > 0 ? { exit: held.some(canClose) ? "close" : "none" } : {}),
     channels: [...held, ...checked].map((c) => {
       const { spliceTxid, conflictTxid, depth, exitBlockedBy } = c.fundingConflict ?? c.fundingCheck;
@@ -99,6 +118,11 @@ export function readFundingHold({ channels, balance, receipts }) {
 export const isCancelledDeposit = (row) =>
   row.status === "failed" && row.dropped === true &&
   row.receiveStatus?.method === "direct-funding" && !!row.receiveStatus.fundingTxid;
+
+/** Two rows of one deposit: its request's, and the one it has of its own while something else pays that. */
+export const isSameDeposit = ({ receiveStatus: a }, { receiveStatus: b }) =>
+  a?.method === "direct-funding" && b?.method === "direct-funding" &&
+  !!a.fundingTxid && a.fundingTxid === b.fundingTxid;
 
 /**
  * The transactions of deposits that can no longer confirm. The engine's receipt
@@ -150,29 +174,36 @@ export function cancelledDepositRow({ request, receipt, known, cancelled }) {
 
 const sats = (n) => `${Number(n).toLocaleString("en-US")} sats`;
 const because = (hold) => `because a ${hold.cancelled.kind} was cancelled before it confirmed`;
+/** The other spend is in a block already, so waiting does not make a payment work. */
+const UNLIKELY = "It will probably not confirm, because its coins were spent elsewhere. This is settled in about an hour.";
 
 /** The hold among the wallet's notes. */
 export function fundingHoldNote(hold) {
   if (hold.state === "checking")
-    return `${sats(hold.sats)} are in a channel that takes no payments while a ${hold.cancelled.kind} is being checked. It may not confirm.`;
-  if (!(hold.sats > 0)) return `Your channel is on hold, ${because(hold)}. None of your money is in it.`;
+    return `${hold.sats > 0 ? `${sats(hold.sats)} are in a channel that` : "Your channel"
+    } takes no payments while a ${hold.cancelled.kind} is being checked. ${UNLIKELY}`;
+  if (!(hold.sats > 0))
+    return `Your channel is on hold, ${because(hold)}.${hold.sats === 0 ? " None of your money is in it." : ""}`;
   return `${sats(hold.sats)} are on hold, ${because(hold)}. ${
-    hold.exit === "close"
-      ? "Force close the channel to get them back."
-      : "The wallet cannot close the channel safely right now."
+    hold.exit === "none"
+      ? "The wallet cannot close the channel safely right now."
+      : hold.channels.some((c) => c.exit === "none")
+        ? "They are in more than one channel, and a force close gets back only a part of them."
+        : "Force close the channel to get them back, less the network fees."
   }`;
 }
 
-/** Why a payment that the money on hold would cover cannot be made. */
-export function heldSendMessage(hold, sendableSats) {
+/** Why a payment cannot be made that the money on hold would cover, or that needs the channel at all. */
+export function heldSendMessage(hold, sendableSats, { feesIncluded = false } = {}) {
   const checking = hold.state === "checking";
   if (sendableSats > 0)
-    return `You can send up to ${sats(sendableSats)} right now. The rest is ${
+    return `You can send up to ${sats(sendableSats)} right now${feesIncluded ? ", fees included" : ""}. The rest is ${
       checking ? `in a channel that takes no payments while a ${hold.cancelled.kind} is being checked` : `on hold, ${because(hold)}`
     }.`;
-  return checking
-    ? `This channel takes no payments while a ${hold.cancelled.kind} is being checked. Try again in about an hour.`
-    : `This money is on hold, ${because(hold)}. See Settings, Channel recovery.`;
+  if (checking) return `This channel takes no payments while a ${hold.cancelled.kind} is being checked. ${UNLIKELY}`;
+  return hold.sats > 0
+    ? `This money is on hold, ${because(hold)}. See Settings, Channel recovery.`
+    : `Your channel is on hold, ${because(hold)}, so nothing can be sent right now. See Settings, Channel recovery.`;
 }
 
 /** What a payment of everything that can be sent leaves behind. */
@@ -184,9 +215,14 @@ export const heldBackMessage = (hold) =>
 /** Why the wallet can be neither emptied nor its channel closed by both nodes together. */
 export const heldDrainMessage = (hold) =>
   hold.state === "checking"
-    ? `This channel is being checked, because a ${hold.cancelled.kind} may not confirm. Try again in about an hour.`
+    ? `This channel cannot be emptied while a ${hold.cancelled.kind} is being checked. ${UNLIKELY}`
     : `This channel is on hold, ${because(hold)}. It cannot be emptied or closed together with your primary node. See Settings, Channel recovery.`;
 
+const isWhat = (state) => (state === "checking" ? "being checked" : "on hold");
 /** Why a receive needs a new channel, given `holdState()`. */
-export const heldReceiveMessage = (state) =>
-  `Your channel is ${state === "checking" ? "being checked" : "on hold"}, so this payment needs a new one.`;
+export const heldReceiveMessage = (state) => `Your channel is ${isWhat(state)}, so this payment needs a new one.`;
+/** Why it cannot be made when the engine's invoice names no way to one. */
+export const heldUnpayableMessage = (state) =>
+  `Your channel is ${isWhat(state)}, so this wallet cannot be paid over Lightning right now.`;
+/** What coins on chain do meanwhile, when no other channel can take them in. */
+export const heldOnChainMessage = (state) => `They stay on chain while your channel is ${isWhat(state)}.`;

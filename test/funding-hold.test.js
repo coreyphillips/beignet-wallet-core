@@ -15,6 +15,7 @@ const DEPOSIT = "d1".repeat(32);
 const NEXT = "d2".repeat(32);
 const RIVAL = "e2".repeat(32);
 const CHANNEL = "33".repeat(32);
+const SECOND = "55".repeat(32);
 const ADDRESS = bech32Encode("bc", [0, ...convertBits(new Array(20).fill(7), 8, 5, true)]);
 const INVOICE = bech32Encode("lnbc500u", new Array(111).fill(0)); // 50,000 sats
 const OPEN_INVOICE = bech32Encode("lnbc", new Array(111).fill(0));
@@ -62,6 +63,8 @@ const live = { "/balance": { onchain: 0, lightning: 150000 }, "/liquidity": { ma
 const checking = { "/balance": { onchain: 0, lightning: 150000 }, "/liquidity": { maxSendableSats: 0 } };
 const wallet = (routes, options = {}) => assetWallet(routes, { assets: undefined, ...options });
 
+/** Said of a deposit whose coins are spent in a block already: no promise that a payment works later. */
+const UNLIKELY = "It will probably not confirm, because its coins were spent elsewhere. This is settled in about an hour.";
 const HOLD = {
   state: "held", sats: 90000, cancelled: { kind: "deposit", sats: 60000 }, exit: "close",
   channels: [{ channelId: CHANNEL, state: "held", exit: "close", txid: DEPOSIT, conflictTxid: RIVAL }],
@@ -83,7 +86,7 @@ both("a channel held after a cancelled deposit says what it holds, why, and that
   );
   assert.equal(Object.values(balance.pending).reduce((sum, part) => sum + part, 0), balance.pendingSats);
   assert.deepEqual(notes, [
-    "90,000 sats are on hold, because a deposit was cancelled before it confirmed. Force close the channel to get them back.",
+    "90,000 sats are on hold, because a deposit was cancelled before it confirmed. Force close the channel to get them back, less the network fees.",
   ]);
 });
 
@@ -99,7 +102,7 @@ test("the total falls by the cancelled deposit alone, and what is on chain stays
   });
   const { balance, notes } = await client.snapshot();
   assert.deepEqual([balance.totalSats, balance.pendingSats, balance.availableSats], [97000, 7000, 0]);
-  assert.equal(notes[0], "7,000 sats arriving. Available after confirmation.");
+  assert.equal(notes[0], "7,000 sats arriving. They stay on chain while your channel is on hold.");
 });
 
 for (const [why, blockedBy] of [
@@ -130,7 +133,7 @@ test("before the sixth confirmation the channel is being checked, and nothing le
     [150000, 0, 0, false],
   );
   assert.deepEqual(notes, [
-    "150,000 sats are in a channel that takes no payments while a transfer is being checked. It may not confirm.",
+    `150,000 sats are in a channel that takes no payments while a transfer is being checked. ${UNLIKELY}`,
   ]);
   // The check ends well: the channel takes payments again, and nothing is left to say.
   Object.assign(routes, live, { "/channels": [channel()] });
@@ -190,18 +193,66 @@ test("what was cancelled is named from the balance, and from the receipt where t
   assert.deepEqual((await cancelled(checked(), { ...checking, ...paid })).cancelled, { kind: "deposit", sats: 60000 });
 });
 
-test("two channels of one payment are held together, and one way out is a way out", async () => {
-  const second = held(blocked("a later commitment was signed after the adoption"), { channelId: "55".repeat(32), localBalanceSats: 10000 });
-  const { client } = wallet(engine([held(), second], { "/balance": { onchain: 0, lightning: 0, conflictedSats: 100000 } }));
-  const { fundingHold } = await client.snapshot();
-  assert.deepEqual([fundingHold.sats, fundingHold.exit, fundingHold.cancelled], [100000, "close", { kind: "deposit", sats: 60000 }]);
+test("two channels of one payment are held together, and a close gets back only what is in the one that can close", async () => {
+  const second = held(blocked("a later commitment was signed after the adoption"), { channelId: SECOND, localBalanceSats: 400000 });
+  const both = (...rows) => wallet(engine(rows, { "/balance": { onchain: 0, lightning: 0, conflictedSats: 650000 } })).client.snapshot();
+  const { fundingHold, notes } = await both(held(), second);
+  assert.deepEqual([fundingHold.sats, fundingHold.exit, fundingHold.cancelled], [650000, "close", { kind: "payment", sats: 100000 }]);
   assert.deepEqual(fundingHold.channels.map((c) => [c.channelId, c.exit, c.blockedBy]), [
-    [CHANNEL, "close", undefined], ["55".repeat(32), "none", "used-since"],
+    [CHANNEL, "close", undefined], [SECOND, "none", "used-since"],
+  ]);
+  const why = "650,000 sats are on hold, because a payment was cancelled before it confirmed.";
+  assert.deepEqual(notes, [`${why} They are in more than one channel, and a force close gets back only a part of them.`]);
+  // Where both can close, or neither, it is all of it or nothing.
+  assert.deepEqual((await both(held(), held(conflict(), { channelId: SECOND, localBalanceSats: 400000 }))).notes, [
+    `${why} Force close the channel to get them back, less the network fees.`,
+  ]);
+  assert.deepEqual((await both(second, { ...second, channelId: CHANNEL, localBalanceSats: 150000 })).notes, [
+    `${why} The wallet cannot close the channel safely right now.`,
   ]);
   // A held one speaks before one that is only being checked.
-  const mixed = wallet(engine([checked({ channelId: "55".repeat(32) }), held()], { "/balance": { onchain: 0, lightning: 150000, conflictedSats: 90000 } }));
+  const mixed = wallet(engine([checked({ channelId: SECOND }), held()], { "/balance": { onchain: 0, lightning: 150000, conflictedSats: 90000 } }));
   const hold = (await mixed.client.snapshot()).fundingHold;
   assert.deepEqual([hold.state, hold.sats, hold.channels.map((c) => c.state)], ["held", 90000, ["held", "checking"]]);
+});
+
+test("how much was cancelled is said only where the balance can tell", async () => {
+  const cancelled = async (rows, conflictedSats, over = {}) =>
+    (await wallet(engine(rows, { "/balance": { onchain: 0, lightning: 0, conflictedSats }, ...over })).client.snapshot()).fundingHold.cancelled;
+  const paid = { "/direct-funding/received": [receipt()], "/receive/requests": { requests: [await savedRequest()] } };
+  // Of 90,000 and a deposit of 60,000 the person paid 120,000 on. The engine's
+  // figure stops at 0, so the 30,000 left are not what was cancelled.
+  const spent = [held(blocked("a later commitment was signed after the adoption"), { localBalanceSats: 30000 })];
+  assert.deepEqual(await cancelled(spent, 0), { kind: "deposit" });
+  assert.deepEqual(await cancelled(spent, 0, paid), { kind: "deposit", sats: 60000 });
+  // Two transactions: a deposit in one channel and a payment of 50,000 out of another.
+  const payment = held(conflict({ spliceTxid: NEXT }), { channelId: SECOND, localBalanceSats: 40000, fundingTxid: NEXT });
+  assert.deepEqual(await cancelled([held(), payment], 180000), { kind: "transfer" });
+  assert.deepEqual(await cancelled([held(), payment], 180000, paid), { kind: "deposit", sats: 60000 });
+  // The same in one channel: a payment of 10,000 went out on top of the deposit.
+  const top = [held(conflict(), { fundingTxid: NEXT, previousFundingTxids: [OPENING, DEPOSIT], localBalanceSats: 140000 })];
+  assert.deepEqual(await cancelled(top, 90000), { kind: "transfer" });
+  assert.deepEqual(await cancelled(top, 90000, paid), { kind: "deposit", sats: 60000 });
+  // One transaction, also where a row names it twice, as it does until the splice locks.
+  assert.deepEqual(await cancelled([held(conflict(), { pendingSpliceTxid: DEPOSIT })], 90000), { kind: "deposit", sats: 60000 });
+  // Each row is rounded down by itself: half a sat in both is no payment.
+  const halves = [CHANNEL, SECOND].map((channelId) => held(conflict(), { channelId, localBalanceSats: 1000 }));
+  assert.deepEqual(await cancelled(halves, 2001), { kind: "transfer" });
+  assert.deepEqual(await cancelled(halves, 2002), { kind: "payment", sats: 2 });
+});
+
+test("a balance read before the hold came says nothing of what is in the channel", async () => {
+  const { client, routes } = wallet(engine([held()], checking));
+  const { fundingHold, balance, notes } = await client.snapshot();
+  assert.deepEqual(fundingHold, { ...without(HOLD, "sats"), cancelled: { kind: "transfer" } });
+  assert.deepEqual([balance.totalSats, "heldSats" in balance], [150000, false]);
+  assert.deepEqual(notes, ["Your channel is on hold, because a transfer was cancelled before it confirmed."]);
+  await assert.rejects(client.prepareSend({ request: INVOICE }), {
+    code: "FUNDS_HELD",
+    message: "Your channel is on hold, because a transfer was cancelled before it confirmed, so nothing can be sent right now. See Settings, Channel recovery.",
+  });
+  routes["/balance"] = { onchain: 0, lightning: 0, conflictedSats: 90000 };
+  assert.deepEqual((await client.snapshot()).fundingHold, HOLD);
 });
 
 test("a payment under way in a held channel is said, since nothing ends it before the hold does", async () => {
@@ -231,7 +282,7 @@ test("a held channel is not a transfer that will confirm, and its money is not o
   const snapshot = await client.snapshot();
   assert.deepEqual(snapshot.notes, [
     "40,000 sats confirmed. They stay on chain while your channel is on hold.",
-    "90,000 sats are on hold, because a deposit was cancelled before it confirmed. Force close the channel to get them back.",
+    "90,000 sats are on hold, because a deposit was cancelled before it confirmed. Force close the channel to get them back, less the network fees.",
   ]);
   assert.equal(snapshot.balance.pendingSats, 40000);
   // The same while it is only being checked, and as ever once it is over.
@@ -244,6 +295,43 @@ test("a held channel is not a transfer that will confirm, and its money is not o
   ]);
 });
 
+test("a hold with nothing of the wallet's in it never says that what is on chain is on its way", async () => {
+  const chain = { "/utxos": [{ height: 690, valueSats: 40000 }] };
+  const sends = [
+    { request: OPEN_INVOICE, amountSats: 10000 }, { request: OPEN_INVOICE, max: true },
+    { request: ADDRESS, amountSats: 10000 }, { request: ADDRESS, max: true },
+  ];
+  // The first deposit of an empty channel was cancelled, and another is on chain.
+  const empty = { ...chain, "/balance": { onchain: 40000, lightning: 0, conflictedSats: 0 } };
+  const { client, record, routes } = wallet(engine([held(conflict(), { localBalanceSats: 60000 })], empty));
+  const says = async (first, second) => {
+    // Whatever the manager last decided, or before it has decided anything.
+    for (const last of [undefined, { action: "wait", reason: "channel-pending" }, { action: "failed", error: "busy" }, { action: "wait", reason: "fee-too-high" }]) {
+      record.lfbw = { ...record.lfbw, lastChannelize: last && { at: NOW, ...last } };
+      assert.deepEqual((await client.snapshot()).notes, [first, second], last?.action);
+    }
+  };
+  await says("40,000 sats confirmed. They stay on chain while your channel is on hold.",
+    "Your channel is on hold, because a deposit was cancelled before it confirmed. None of your money is in it.");
+  for (const send of sends) await assert.rejects(client.prepareSend(send), {
+    code: "FUNDS_HELD",
+    message: "Your channel is on hold, because a deposit was cancelled before it confirmed, so nothing can be sent right now. See Settings, Channel recovery.",
+  }, JSON.stringify(send).slice(-24));
+
+  Object.assign(routes, { "/channels": [checked({ localBalanceSats: 0 })], "/balance": { onchain: 40000, lightning: 0 } });
+  await says("40,000 sats confirmed. They stay on chain while your channel is being checked.",
+    `Your channel takes no payments while a transfer is being checked. ${UNLIKELY}`);
+  for (const send of sends) await assert.rejects(client.prepareSend(send), BEING_CHECKED, JSON.stringify(send).slice(-24));
+
+  // Beside a channel that takes payments, what is on chain moves into that one.
+  Object.assign(routes, engine([held(conflict(), { localBalanceSats: 60000 }), other], {
+    ...chain, "/balance": { onchain: 40000, lightning: 30000, conflictedSats: 0 }, "/liquidity": { maxSendableSats: 29000 },
+  }));
+  record.lfbw = { ...record.lfbw, lastChannelize: { at: NOW, action: "wait", reason: "splicing" } };
+  assert.equal((await client.snapshot()).notes[0], "40,000 sats confirmed. They move once the current transfer confirms.");
+  await assert.rejects(client.prepareSend({ request: INVOICE }), { code: "INSUFFICIENT_FUNDS", message: /^This is 21,\d{3} sats more than you can send right now\. 40,000 sats moving into your channel/ });
+});
+
 // --- sending
 
 const ON_HOLD = {
@@ -252,7 +340,7 @@ const ON_HOLD = {
 };
 const BEING_CHECKED = {
   code: "FUNDS_HELD",
-  message: "This channel takes no payments while a transfer is being checked. Try again in about an hour.",
+  message: `This channel takes no payments while a transfer is being checked. ${UNLIKELY}`,
 };
 for (const [name, row, over, refused] of [
   ["held", held(), {}, ON_HOLD], ["being checked", checked(), checking, BEING_CHECKED],
@@ -283,10 +371,12 @@ test("a payment that a second channel can make goes out, and one past it says ho
   assert.equal((await client.prepareSend({ request: OPEN_INVOICE, amountSats: 20000 })).amountSats, 20000);
   const some = (sats) => ({
     code: "FUNDS_HELD",
-    message: `You can send up to ${sats} sats right now. The rest is on hold, because a deposit was cancelled before it confirmed.`,
+    message: `You can send up to ${sats}. The rest is on hold, because a deposit was cancelled before it confirmed.`,
   });
-  await assert.rejects(client.prepareSend({ request: INVOICE }), some("29,000"));
-  await assert.rejects(client.prepareSend({ request: ADDRESS, amountSats: 50000 }), some("25,000"));
+  // Over Lightning the fee comes out of the same figure. What a splice can pay is net of its fee.
+  await assert.rejects(client.prepareSend({ request: INVOICE }), some("29,000 sats right now, fees included"));
+  await assert.rejects(client.prepareSend({ request: OPEN_INVOICE, amountSats: 29000 }), some("29,000 sats right now, fees included"));
+  await assert.rejects(client.prepareSend({ request: ADDRESS, amountSats: 50000 }), some("25,000 sats right now"));
   // More than the held money would cover: that is not what is missing.
   await assert.rejects(client.prepareSend({ request: OPEN_INVOICE, amountSats: 500000 }), { code: "INSUFFICIENT_FUNDS" });
   await assert.rejects(client.prepareSend({ request: ADDRESS, amountSats: 500000 }), { code: "INSUFFICIENT_FUNDS" });
@@ -312,10 +402,16 @@ test("emptying the wallet is refused with the hold as the reason", async () => {
   });
   Object.assign(routes, checking, { "/channels": [checked()] });
   await assert.rejects(client.prepareDrain({ address: ADDRESS }), {
-    code: "FUNDS_HELD", message: "This channel is being checked, because a transfer may not confirm. Try again in about an hour.",
+    code: "FUNDS_HELD", message: `This channel cannot be emptied while a transfer is being checked. ${UNLIKELY}`,
   });
   Object.assign(routes, live, { "/channels": [channel()] });
   await assert.rejects(client.prepareDrain({ address: ADDRESS }), { code: "DRAIN_BUSY" });
+  // Another cause is not the hold's doing.
+  Object.assign(routes, engine([held()]));
+  for (const [code, status] of [["DRAIN_UNAVAILABLE", 409], ["PRIMARY_OFFLINE", 409], ["DRAIN_IN_PROGRESS", 409], ["INVALID_PARAMS", 400], ["INTERNAL_ERROR", 500]]) {
+    routes["/drain/quote"] = refusal(code, { module: false, status });
+    await assert.rejects(client.prepareDrain({ address: ADDRESS }), { code: code === "DRAIN_UNAVAILABLE" ? "FUNDS_HELD" : code });
+  }
 });
 
 // --- receiving
@@ -337,9 +433,52 @@ both("a receive meanwhile opens a new channel, and says so", async (options) => 
   assert.deepEqual((await client.quoteReceive({ amountSats: 30000 })).warnings, [
     "Your channel is being checked, so this payment needs a new one.",
   ]);
-  // A second channel that has the room takes it as ever.
-  routes["/channels"] = [held(), { ...other, remoteBalanceSats: 40000 }];
-  assert.deepEqual((await client.quoteReceive({ amountSats: 30000 })).warnings, []);
+  // A second channel that has the room takes it as ever, and one without it is made bigger.
+  for (const remoteBalanceSats of [40000, 5000]) {
+    routes["/channels"] = [held(), { ...other, remoteBalanceSats }];
+    assert.deepEqual((await client.quoteReceive({ amountSats: 30000 })).warnings, []);
+  }
+});
+
+both("a request that nobody could pay is refused, and one that opens a new channel is given", async (options) => {
+  const ANOTHER = "03" + "7c".repeat(32);
+  const hint = (pubkey) => [{ pubkey, shortChannelId: "0a0000000100000", feeBaseMsat: 0, feeProportionalMillionths: 0, cltvExpiryDelta: 144 }];
+  const decoded = (routingHints) => ({ paymentHash: HASH, amountSats: 50000, timestamp: NOW / 1000, expiry: 600, ...(routingHints ? { routingHints } : {}) });
+  const { client, routes, record, asked } = wallet(engine([held()], {
+    "/jit/quote": { accepted: true, withinCeilings: true, feeSats: 0, flatFeeSat: 0, feePpm: 0, lspPubkey: PRIMARY },
+    "/address/new": { address: ADDRESS },
+    "/jit/invoice": { bolt11: INVOICE, paymentHash: HASH, flatFeeSat: 0, feePpm: 0, feeMode: "skim" },
+    "/receive/requests": (body) => (body?.request ? { request: { ...body.request, createdAt: NOW } } : { requests: [] }),
+  }), options);
+  const saved = () => asked("/receive/requests").filter((call) => call.method === "POST").length;
+  const receive = async () => client.receive(await client.quoteReceive({ amountSats: 50000 }));
+  // The engine may take the channel on hold for one that receives. Then nothing
+  // in the invoice leads to the primary, or only a way to another channel.
+  for (const [row, words] of [[held(), "on hold"], [checked(), "being checked"]]) {
+    Object.assign(routes, { "/channels": [row] });
+    for (const routingHints of [undefined, [], [hint(ANOTHER)]]) {
+      routes["/invoice/decode"] = decoded(routingHints);
+      await assert.rejects(receive(), {
+        code: "RECEIVE_UNAVAILABLE", message: `Your channel is ${words}, so this wallet cannot be paid over Lightning right now.`,
+      });
+    }
+  }
+  assert.equal(saved(), 0);
+  routes["/invoice/decode"] = decoded([hint(ANOTHER), hint(PRIMARY)]);
+  assert.equal((await receive()).paymentHash, HASH);
+  assert.equal(saved(), 1);
+  // With ranked primaries it is the one the engine chose that has to have a way in.
+  const small = { ...other, peerPubkey: ANOTHER };
+  record.lfbw = { ...record.lfbw, primaries: [{ pubkey: PRIMARY }, { pubkey: ANOTHER }] };
+  Object.assign(routes, { "/channels": [held(), small], "/invoice/decode": decoded([hint(ANOTHER)]) });
+  await assert.rejects(receive(), { code: "RECEIVE_UNAVAILABLE", message: /^Your channel is on hold, so this wallet cannot be paid/ });
+  routes["/jit/quote"] = { ...routes["/jit/quote"], lspPubkey: ANOTHER };
+  assert.deepEqual((await client.quoteReceive({ amountSats: 50000 })).warnings, []);
+  assert.equal((await receive()).peer, ANOTHER);
+  delete record.lfbw.primaries;
+  // Without a hold an invoice is given out as it came.
+  Object.assign(routes, { "/channels": [{ ...other, remoteBalanceSats: 0 }], "/invoice/decode": decoded() });
+  assert.equal((await receive()).paymentHash, HASH);
 });
 
 // --- history
@@ -459,6 +598,40 @@ for (const [way, paid] of [
     Object.assign(routes, { "/payments": [], "/channels": [], "/direct-funding/received": [], "/balance": { onchain: 0, lightning: 0 } });
     assert.deepEqual(sorted(await history(wallet({ ...routes }, { store }).client)), expected);
   });
+
+for (const seen of ["had seen the cancelled deposit", "opens on the second payment"])
+  for (const gone of ["is listed no more", "cannot be looked up"])
+    test(`one cancelled deposit keeps one row when a second payment ${gone}, in a wallet that ${seen}`, async () => {
+      const store = appStore();
+      const { client, routes, clock } = wallet(await paidBy([held()]), { store });
+      if (seen === "had seen the cancelled deposit") assert.deepEqual(await history(client), [CANCELLED]);
+      // The request is paid again, to its address: the deposit has a row beside it for now.
+      clock.now += 60000;
+      routes["/receive/onchain"] = { address: ADDRESS, transactions: [{ txid: RIVAL, amountSats: 60000, confirmed: false }] };
+      assert.deepEqual((await history(client)).map(([id, , status]) => [id, status]).sort(), [
+        [`funding:${DEPOSIT}`, "failed"], [`payment:${HASH}`, "pending"],
+      ]);
+      clock.now += 60000;
+      routes["/receive/onchain"] = gone === "is listed no more"
+        ? { address: ADDRESS, transactions: [] } : refusal("INTERNAL_ERROR", { module: false, status: 500 });
+      // A failed lookup keeps what was seen, until the page is opened again.
+      if (gone === "is listed no more") assert.deepEqual(await history(client), [CANCELLED]);
+      else await history(client);
+      assert.deepEqual(await history(wallet({ ...routes }, { store, clock }).client), [CANCELLED], "after a new start");
+      assert.ok(store.rows().filter((row) => row.status === "failed").length <= 1);
+    });
+
+test("a hold that lifts while a second payment is on its way leaves the deposit one row", async () => {
+  const store = appStore();
+  const { client, routes, clock } = wallet(await paidBy([held()]), { store });
+  assert.deepEqual(await history(client), [CANCELLED]);
+  clock.now += 60000;
+  routes["/receive/onchain"] = { address: ADDRESS, transactions: [{ txid: RIVAL, amountSats: 60000, confirmed: false }] };
+  assert.equal((await history(client)).length, 2);
+  Object.assign(routes, live, { "/channels": [channel()] });
+  assert.deepEqual(await history(client), [PAID]);
+  assert.deepEqual(await history(wallet({ ...routes }, { store, clock }).client), [PAID], "after a new start");
+});
 
 test("a stored row that claims to be a cancelled deposit is read with the same care as any other", async () => {
   const store = appStore();

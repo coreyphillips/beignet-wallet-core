@@ -298,13 +298,21 @@ export interface AddPrimaryInput {
 export interface FundingHold {
   /** "checking" until the other spend is final, which takes six confirmations. */
   state: "held" | "checking";
-  /** The money in it. Held, it is `balance.heldSats` and in no other part of the balance. Being checked, it is still counted as before. */
-  sats: number;
+  /**
+   * The money in it. Held, it is `balance.heldSats` and in no other part of the
+   * balance. Being checked, it is still counted as before. Absent while the
+   * engine has not said how much is held, which is not 0.
+   */
+  sats?: number;
   /** The engine has no record of the cancelled transfer, so `sats` still includes it. */
   includesCancelled?: true;
   /** What was cancelled: "transfer" where nothing says which way it went, and no amount where nobody knows it. */
   cancelled: { kind: "deposit" | "payment" | "transfer"; sats?: number };
-  /** Held only: "close" when a force close gets the money back, "none" when the engine would refuse it now. */
+  /**
+   * Held only: "close" when a force close gets the money of at least one held
+   * channel back, and `channels[].exit` says which. "none" when the engine
+   * would refuse it for each of them now.
+   */
   exit?: "close" | "none";
   channels: Array<{
     channelId: string;

@@ -11,6 +11,7 @@ import {
   retainedKeys,
   arrivingFundsNote,
   channelizeNote,
+  unconfirmedNote,
   INBOUND_HEADROOM_SATS,
   REVERT_NOTE_MS,
 } from "./lfbw.js";
@@ -22,8 +23,10 @@ import {
   heldDrainMessage,
   heldReceiveMessage,
   heldSendMessage,
+  heldUnpayableMessage,
   holdState,
   isCancelledDeposit,
+  isSameDeposit,
   onHold,
   readFundingHold,
   settleDeposit,
@@ -278,6 +281,9 @@ function keepPayAll(row, previous) {
       feeSats: previous.feeSats, feeKnown: previous.feeKnown, feeEstimated: previous.feeEstimated }
     : row;
 }
+/** Whether an invoice names a way to its payee through `peer`. */
+const leadsThrough = (hints, peer) =>
+  !!peer && (hints ?? []).flat().some((hop) => text(hop?.pubkey).toLowerCase() === peer.toLowerCase());
 const peerConnected = (peer) =>
   peer.connected || peer.state === "connected" || peer.state === "ready";
 // A send needs a primary to be connected: the one primary, or with ranked
@@ -1710,10 +1716,11 @@ export class WalletClient {
       let final = keepKnown(read, ledger.get(row.id));
       // Replace a locally submitted row with its engine identity. Otherwise
       // pruning that engine read would restore both copies of the payment.
+      // So with a deposit: its last row is the one to remember.
       for (const [id, saved] of ledger) {
         if (id !== row.id && (saved.reference === row.reference ||
           (final.conversion?.txid && final.conversion.txid === saved.txid) ||
-          final.drain?.txids.includes(saved.txid))) {
+          final.drain?.txids.includes(saved.txid) || isSameDeposit(final, saved))) {
           final = keepPayAll(final, saved);
           ledger.delete(id);
           changed = true;
@@ -2655,10 +2662,7 @@ export class WalletClient {
       notes.push("Wallet setup is not finished. Check Settings.");
     const apart = rec.assets === true ? status.unconfirmed + status.confirmedOnchain : 0;
     if (apart > 0) notes.push(onChainNote(apart, !channels.every(isClosed)));
-    else if (status.unconfirmed > 0)
-      notes.push(
-        `${formatSats(status.unconfirmed)} sats arriving. Available after confirmation.`,
-      );
+    else if (status.unconfirmed > 0) notes.push(unconfirmedNote(status));
     // Confirmed on-chain funds say what the wallet is doing with them, from its
     // last channelize decision, so a refused or waiting move is never dressed
     // up as progress.
@@ -2847,7 +2851,8 @@ export class WalletClient {
           (other) =>
             !restored.kept.has(other) &&
             ((row.txid && other.txid === row.txid) ||
-              (row.paymentHash && other.paymentHash === row.paymentHash)),
+              (row.paymentHash && other.paymentHash === row.paymentHash) ||
+              isSameDeposit(row, other)),
         ),
     );
     if (assets) {
@@ -3008,11 +3013,15 @@ export class WalletClient {
       return null;
     }
   }
-  /** Refuses a payment that would go out if the money on hold were free, with that as the reason. */
-  async _refuseOnHold(neededSats, sendableSats, channels) {
+  /**
+   * Refuses a payment that would go out if the money on hold were free, with
+   * that as the reason. Where nothing can be sent it is the reason for any
+   * amount: money on chain does not move in while the channel is on hold.
+   */
+  async _refuseOnHold(neededSats, sendableSats, { channels, feesIncluded } = {}) {
     const hold = await this._fundingHold(channels);
-    if (hold?.sats > 0 && (!(sendableSats > 0) || neededSats <= sendableSats + hold.sats))
-      throw new WalletError(heldSendMessage(hold, sendableSats), "FUNDS_HELD");
+    if (hold && (!(sendableSats > 0) || (hold.sats > 0 && neededSats <= sendableSats + hold.sats)))
+      throw new WalletError(heldSendMessage(hold, sendableSats, { feesIncluded }), "FUNDS_HELD");
   }
   async quoteMax({ request, feeRate } = {}) {
     const review = await this._prepareSend({ request, max: true, feeRate }, false);
@@ -3036,7 +3045,7 @@ export class WalletClient {
       "Select a channel to force close.", "INVALID_PARAMS");
     const mode = forceCloseChannelId === undefined ? {} : { forceCloseChannelId };
     const progress = drainRecord(await this._post("/drain/quote", { requestId, address: parsed.address, ...mode }, true).catch(async (error) => {
-      const hold = await this._fundingHold();
+      const hold = ["DRAIN_BUSY", "DRAIN_UNAVAILABLE"].includes(error?.code) ? await this._fundingHold() : null;
       throw hold ? new WalletError(heldDrainMessage(hold), "FUNDS_HELD") : error;
     }));
     this._assertEpoch(epoch);
@@ -3271,7 +3280,7 @@ export class WalletClient {
       ]);
       const sendable = integerField(liquidity.maxSendableSats ?? liquidity.sendableSats, "available balance");
       const refuseShortfall = async (needed) => {
-        await this._refuseOnHold(needed, sendable);
+        await this._refuseOnHold(needed, sendable, { feesIncluded: true });
         const keys = primaryKeys(rec.lfbw);
         requires(
           keys.length === 0 ||
@@ -3428,7 +3437,7 @@ export class WalletClient {
       const home =
         homeChannel(channels, keys) ??
         (Array.isArray(rec.lfbw.primaries) ? homeChannel(channels, retainedKeys(rec.lfbw)) : null);
-      if (!home) await this._refuseOnHold(amount ?? 0, 0, channels);
+      if (!home) await this._refuseOnHold(amount ?? 0, 0, { channels });
       requires(
         home,
         "Your wallet is still getting ready to send to a Bitcoin address. Wait for its funds to become available.",
@@ -3473,7 +3482,7 @@ export class WalletClient {
         // (coreyphillips/beignet#1922); otherwise the refusal stands as before.
         plan = max ? null : await this._channelSendPlan({ destination, amount, feeratePerkw, channels });
         if (!plan) {
-          await this._refuseOnHold(amount, quote.maxAmountSats, channels);
+          await this._refuseOnHold(amount, quote.maxAmountSats, { channels });
           const arriving = await this._arrivingFunds(
             amount,
             rec,
@@ -4253,10 +4262,8 @@ export class WalletClient {
     );
     let feeSats = 0;
     let feePolicy;
+    let channelHold = null;
     const warnings = [];
-    // The channel that would take it does not, so the primary opens another.
-    const held = plan.kind === "jit" ? holdState(bitcoinChannels(channels)) : null;
-    if (held) warnings.push(heldReceiveMessage(held));
     if (plan.kind === "jit") {
       requires(
         amount != null,
@@ -4272,6 +4279,10 @@ export class WalletClient {
       }
       if (PUBKEY_RE.test(text(quote?.lspPubkey))) steered = { peer: text(quote.lspPubkey).toLowerCase(), skipped: quote.skipped };
       else if (target) steered = { peer: target };
+      // A channel with that primary is made bigger where it has too little room.
+      // One that takes no payments is not, so the primary opens another.
+      if (!homeChannel(channels, steered?.peer ?? keys)) channelHold = holdState(bitcoinChannels(channels));
+      if (channelHold) warnings.push(heldReceiveMessage(channelHold));
       requires(
         quote.accepted === true && quote.withinCeilings === true,
         [...warnings, quote.reason ||
@@ -4334,6 +4345,7 @@ export class WalletClient {
       peer: steered?.peer,
       feePolicy,
       offlineQuote,
+      channelHold,
       ...(assets ? { assets } : {}),
       ...(previous?.walletId === this.connection.walletId && previous.plan === "offline" ? { preparedRequest: previous.preparedRequest } : {}),
     });
@@ -4478,6 +4490,10 @@ export class WalletClient {
       "The wallet returned inconsistent payment details. Do not share this request.",
       "INVALID_RESPONSE",
     );
+    // An engine that takes the channel on hold for one that receives leaves out
+    // the way to a new one, and then nobody can pay this.
+    requires(!held.channelHold || leadsThrough(decoded.routingHints, held.peer ?? held.rec.lfbw.primaryPubkey),
+      heldUnpayableMessage(held.channelHold), "RECEIVE_UNAVAILABLE");
     const invoiceExpiry =
       (Number(decoded.timestamp) + Number(decoded.expiry ?? 3600)) * 1000;
     requires(
