@@ -252,7 +252,11 @@ export function fillConversion(conversion, known) {
 const readWarnings = (value) =>
   listOf(value, "warnings").map((warning) => {
     const code = codeOrNull(warning?.code ?? warning);
-    return { code: code ?? "INVALID_RESPONSE", message: MESSAGES.get(code) ?? UNREAD_WARNING };
+    return {
+      code: code ?? "INVALID_RESPONSE",
+      message: MESSAGES.get(code) ?? UNREAD_WARNING,
+      ...given("count", countOrNull(warning?.count)),
+    };
   });
 /** Whether a switch can be made, and what stops it. Null when the answer says neither yes nor no. */
 export function readCheck(value) {

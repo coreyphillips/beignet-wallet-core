@@ -64,16 +64,17 @@ both("what stops a switch is a code in this package's words, with the time to as
   const { client, routes } = await switching({
     [CHECK]: {
       can: false, reason: "SWITCH_BUSY", message: FOREIGN, needs: FOREIGN, retryAt: NOW + 60000,
-      warnings: ["BACKUP_MISSING", { code: "SOMETHING_NEW", message: FOREIGN }, FOREIGN],
+      warnings: ["BACKUP_MISSING", { code: "SOMETHING_NEW", message: FOREIGN, count: 3 }, FOREIGN, { code: "BACKUP_MISSING", count: "2" }],
     },
   }, options);
   const check = await client.canConvert(DOLLAR);
   const { warnings, ...rest } = check;
   assert.deepEqual(rest, { can: false, reason: "SWITCH_BUSY", message: assetMessage("SWITCH_BUSY"), retryAt: NOW + 60000 });
-  assert.deepEqual(warnings.map(({ code }) => code), ["BACKUP_MISSING", "SOMETHING_NEW", "INVALID_RESPONSE"]);
+  assert.deepEqual(warnings.map(({ code }) => code), ["BACKUP_MISSING", "SOMETHING_NEW", "INVALID_RESPONSE", "BACKUP_MISSING"]);
+  assert.deepEqual(warnings.map((warning) => warning.count), [undefined, 3, undefined, undefined]);
   assert.equal(warnings[0].message, assetMessage("BACKUP_MISSING"));
   // A warning nobody can read is still one, and does not say that something failed.
-  for (const { message } of warnings.slice(1)) assert.match(message, /warning/);
+  for (const { message } of warnings.slice(1, 3)) assert.match(message, /warning/);
   silent(check);
   routes[CHECK] = { can: true, reason: "SWITCH_UNFIT" };
   assert.deepEqual(await client.canConvert(DOLLAR),
@@ -182,9 +183,51 @@ both("a review starts one switch, once", async (options) => {
   const review = await wallet.client.quoteConversion({ to: DOLLAR });
   const [first, second] = await Promise.allSettled([wallet.client.convert(review), wallet.client.convert(review)]);
   assert.equal(first.value.phase, "starting");
-  assert.equal(second.reason.code, "INVALID_REVIEW");
-  await assert.rejects(wallet.client.convert(review), { code: "INVALID_REVIEW" });
+  assert.equal(second.reason.code, "SWITCH_IN_PROGRESS");
+  // Sent once more, it is answered with the switch it started: an error would say that none did.
+  assert.deepEqual(await wallet.client.convert(review), first.value);
+  wallet.clock.now = review.expiresAt;
+  assert.deepEqual(await wallet.client.convert(review), first.value);
   assert.equal(wallet.asked(START).length, 1);
+});
+
+both("a price asked for again and run out is answered with the switch its first start may have made", async (options) => {
+  const wallet = await switching({ [START]: lost(), [STATUS]: lost() }, options);
+  assert.equal((await wallet.client.convert(await wallet.client.quoteConversion({ to: DOLLAR }))).phase, "uncertain");
+  const again = await wallet.client.quoteConversion({ to: DOLLAR });
+  wallet.clock.now = again.expiresAt;
+  assert.equal((await wallet.client.convert(again)).phase, "uncertain");
+  assert.equal(wallet.asked(START).length, 1);
+});
+
+both("a second switch does not start, nor take the place of the first, while that one runs or may", async (options) => {
+  const wallet = await switching({ [START]: status(), [STATUS]: status({ phase: "agreeing" }) }, options);
+  const first = await wallet.client.quoteConversion({ to: DOLLAR });
+  wallet.routes[QUOTE] = quoted({ quoteId: "f6".repeat(32), getsAbout: { assetId: GOLD, units: "5" } });
+  const second = await wallet.client.quoteConversion({ to: GOLD });
+  await wallet.client.convert(first);
+  await assert.rejects(wallet.client.convert(second), { code: "SWITCH_IN_PROGRESS" });
+  wallet.routes[STATUS] = lost();
+  await assert.rejects(wallet.client.convert(second), { code: "SWITCH_IN_PROGRESS" });
+  assert.equal(wallet.asked(START).length, 1);
+  wallet.routes["/x/assets/state"] = { ...holdsBitcoin["/x/assets/state"], conversion: { id: SWITCH, phase: "agreeing", to: DOLLAR, txid: null } };
+  assert.equal((await wallet.client.snapshot()).conversion.id, SWITCH);
+  // Once the first has ended, the second review is as good as it was.
+  wallet.routes[STATUS] = status({ phase: "returned", reason: "PRIMARY_DECLINED" });
+  wallet.routes[START] = status({ id: "f6".repeat(32) });
+  assert.equal((await wallet.client.convert(second)).id, second.id);
+});
+
+both("a switch that has ended does not say that none runs while the state does not read", async (options) => {
+  const wallet = await switching({}, options);
+  await start(wallet);
+  moveOn(wallet, "done");
+  wallet.routes[STATE] = lost();
+  const snapshot = await wallet.client.snapshot();
+  assert.equal("conversion" in snapshot, false);
+  assert.equal(snapshot.activity[0].status, "completed");
+  moveOn(wallet, "done");
+  assert.equal((await wallet.client.snapshot()).conversion, null);
 });
 
 both("a changed review, an expired one and one of another client or wallet start nothing", async (options) => {
@@ -752,7 +795,7 @@ test("the preview runs a switch through its phases and then holds the asset", as
   const started = await client.convert(review);
   assert.equal(started.phase, "starting");
   assert.equal(started.message, assetMessage("starting"));
-  await assert.rejects(client.convert(review), { code: "INVALID_REVIEW" });
+  assert.deepEqual(await client.convert(review), started);
   // The old balance stands until it is done, and cannot be spent meanwhile.
   clock.now += 6000;
   const during = await client.snapshot();

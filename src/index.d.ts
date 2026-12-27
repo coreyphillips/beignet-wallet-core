@@ -160,6 +160,8 @@ export interface Conversion {
 export interface ConversionWarning {
   code: string;
   message: string;
+  /** How many things it is about, where it counts any. */
+  count?: number;
 }
 /** Whether a switch can be made now. */
 export interface ConversionCheck {
@@ -728,9 +730,10 @@ export interface WalletClientInterface {
   quoteConversion(input: { to: string | null }): Promise<ConversionReview>;
   /**
    * Starts the reviewed switch: a money call, made once and never repeated. An
-   * error says that nothing started, SWITCH_IN_PROGRESS also that another
-   * switch is under way. One that may have started is answered as `uncertain`:
-   * ask for it with `getConversion`, never start another.
+   * error says that this call started nothing, and SWITCH_IN_PROGRESS that a
+   * switch is under way already, this one or another. A review that was sent
+   * before is answered with its switch, and one that may have started as
+   * `uncertain`: ask for it with `getConversion`, never start another.
    */
   convert(review: ConversionReview): Promise<Conversion>;
   /** A switch by the ID of its review. */

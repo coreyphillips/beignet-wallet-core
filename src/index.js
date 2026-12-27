@@ -2111,7 +2111,8 @@ export class WalletClient {
     const last = this._switches.get(walletId)?.conversion;
     const listed = last && activity.find((row) => row.id === `switch:${last.id}`)?.conversion;
     if (!read && listed && !isUnderWay(listed)) this._hearSwitch(walletId, listed);
-    if (read) assets.conversion = isUnderWay(read) ? read : null;
+    // One that has ended says nothing of another, which only the state can name.
+    if (read && (isUnderWay(read) || assets.conversion !== undefined)) assets.conversion = isUnderWay(read) ? read : null;
     const known = this._switches.get(walletId);
     if (!known) return;
     const conversion = clone(known.conversion);
@@ -4638,18 +4639,30 @@ export class WalletClient {
    * yet.
    */
   async convert(review) {
-    const held = this._conversionReviews.get(review?.id);
-    requires(held && held.walletId === this.connection.walletId,
-      "Ask for the price of this switch again before you start it.", "INVALID_REVIEW");
-    requires(JSON.stringify(review) === JSON.stringify(held.review),
-      "The switch changed. Review it again before you start it.", "REVIEW_CHANGED");
-    requires(held.review.expiresAt > this._now(), assetMessage("QUOTE_EXPIRED"), "QUOTE_EXPIRED");
-    const { walletId } = held;
+    const { walletId } = this.connection;
     // One at a time: a second could be refused while the first begins the same switch.
     requires(!this._switchStarts.has(walletId), assetMessage("SWITCH_IN_PROGRESS"), "SWITCH_IN_PROGRESS");
-    this._conversionReviews.delete(review.id);
+    const held = this._conversionReviews.get(review?.id);
+    const usable = held?.walletId === walletId && held.review.expiresAt > this._now();
+    // A review that was sent before is answered with its switch: an error would say that none started.
+    const sent = this._knownSwitch(walletId, review?.id);
+    if (!usable && sent) return clone(sent.conversion);
+    requires(held?.walletId === walletId, "Ask for the price of this switch again before you start it.", "INVALID_REVIEW");
+    requires(JSON.stringify(review) === JSON.stringify(held.review),
+      "The switch changed. Review it again before you start it.", "REVIEW_CHANGED");
+    requires(usable, assetMessage("QUOTE_EXPIRED"), "QUOTE_EXPIRED");
     this._switchStarts.add(walletId);
     try {
+      // Nor does another one take the place of a switch that runs, or may.
+      const last = this._switches.get(walletId)?.conversion;
+      if (last && last.id !== review.id && isUnderWay(last)) {
+        const stands = await this._findSwitch(walletId, last.id).catch(() => last);
+        requires(!isUnderWay(stands), assetMessage("SWITCH_IN_PROGRESS"), "SWITCH_IN_PROGRESS");
+        // Another wallet or primary may have been chosen meanwhile.
+        requires(this._conversionReviews.get(review.id) === held,
+          "Ask for the price of this switch again before you start it.", "INVALID_REVIEW");
+      }
+      this._conversionReviews.delete(review.id);
       return await this._startSwitch(walletId, held.review);
     } finally {
       this._switchStarts.delete(walletId);
@@ -4767,7 +4780,7 @@ export class DemoWalletClient {
    * ID, or null for bitcoin. Left out, the preview knows no assets. A switch
    * goes through its phases by the clock `now`, and ends as `switchEnds` says.
    */
-  constructor({ unit, now = Date.now, switchEnds = "done" } = {}) {
+  constructor({ unit, now = () => Date.now(), switchEnds = "done" } = {}) {
     requires(demoEnds(switchEnds), "Choose a way for the preview's switch to end.", "INVALID_PARAMS");
     this.demo = true;
     this._now = now;
@@ -4894,6 +4907,7 @@ export class DemoWalletClient {
   }
   async convert(review) {
     const held = this._conversionReviews.get(review?.id);
+    if (!held && this._activity.some(({ id }) => id === `switch:${review?.id}`)) return this.getConversion(review.id);
     requires(held, "Ask for the price of this switch again before you start it.", "INVALID_REVIEW");
     requires(JSON.stringify(review) === JSON.stringify(held),
       "The switch changed. Review it again before you start it.", "REVIEW_CHANGED");
