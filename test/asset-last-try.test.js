@@ -292,8 +292,8 @@ both("a payment that ends while a refresh reads shows what it took, and not what
     }
 });
 
-both("an invoice that was paid in bitcoin stays so while a try of it in units is uncertain", async (options) => {
-  for (const by of ["here", "there"]) {
+both("an invoice that was paid in bitcoin stays so, whatever the module says of a try of it in units", async (options) => {
+  for (const by of ["here", "there"]) for (const phase of ["uncertain", "sending", "paid"]) {
     const module = new AssetModule();
     const store = appStore();
     const { bolt11, paymentHash } = module.invoice();
@@ -305,10 +305,11 @@ both("an invoice that was paid in bitcoin stays so while a try of it in units is
     await here.client.snapshot();
     // The engine never had a record of that try, so nothing there kept the invoice from being paid in bitcoin.
     module.payments.set(paymentHash, { ...module.payments.get(paymentHash), status: "COMPLETED", auxiliary: undefined });
+    module.rows[0].phase = phase;
     for (const time of ["at first", "and later"]) {
       const { status, asset } = (await here.client.snapshot()).activity.find((row) => row.paymentHash === paymentHash);
-      if (by === "here") assert.equal((await client.send(review)).status, "uncertain", time);
-      assert.deepEqual([[status, asset], ...store.rows().map((row) => [row.status, row.asset])], [["completed", undefined], ["completed", undefined]], `${by}, ${time}`);
+      if (by === "here" && phase === "uncertain") assert.equal((await client.send(review)).status, phase, time);
+      assert.deepEqual([[status, asset], ...store.rows().map((row) => [row.status, row.asset])], [["completed", undefined], ["completed", undefined]], `${by}, ${phase}, ${time}`);
     }
   }
 });
