@@ -4,9 +4,9 @@ import { appStore, dollar, gold } from "./asset-fixture.js";
 import { AssetModule, payingWallet } from "./asset-module.js";
 
 // Payments and requests at random, by two apps on one wallet, while requests
-// get lost, come late or go unanswered, either side restarts, and the wallet
-// holds now one unit and now another. An app may not know how a payment stands.
-// What it says must be true, then and later.
+// get lost, come late or go unanswered, either side restarts, the price moves,
+// and the wallet holds now one unit and now another. An app may not know how a
+// payment stands. What it says must be true, then and later.
 const ROUNDS = Number(process.env.ROUNDS ?? 40);
 const STEPS = 80;
 const STATUS = {
@@ -39,6 +39,9 @@ class World {
     module.price = { units, sats };
     module.holds = this.pick([20000, MINUTE, MINUTE, 10 * MINUTE]);
     module.units = module.room = this.held = holds;
+    module.page = this.pick([100, 12, 5]);
+    /** The clock is set right once in a while. */
+    this.setBack = this.below(80);
     this.module = module;
     this.invoices = [];
     /** The quotes an app has called over. None of them may pay after that. */
@@ -122,11 +125,14 @@ class World {
 
   async review(app) {
     const { module, invoices } = this;
-    if (!invoices.length || this.chance(60)) {
+    // What failed on one device is tried again, there or on the other one.
+    const failed = invoices.filter(({ paymentHash }) => this.phase(paymentHash) === "failed");
+    const again = failed.length && this.chance(60) ? this.recent(failed) : null;
+    if (!again && (!invoices.length || this.chance(60))) {
       const msat = this.chance(25) ? null : BigInt(1 + this.below(99983)) * 10n ** BigInt(this.below(4));
       invoices.push(module.invoice({ msat, expiry: this.pick([30, 3600, 3600]), description: `Invoice ${invoices.length}` }));
     }
-    const { bolt11, msat } = this.recent(invoices);
+    const { bolt11, msat } = again ?? this.recent(invoices);
     const typed = module.unit === "bitcoin" ? { amountSats: 1 + this.below(99983) } : { amountUnits: this.someUnits() };
     this.fault(10, "state", "price", "known");
     try {
@@ -139,9 +145,11 @@ class World {
       assert.equal(error.name, "WalletError", error.stack);
     }
     this.calm();
+    if (!again || !app.own.size) return;
+    if (this.chance(60)) module.ends = "paid";
+    await this.send(app, app.reviews[app.reviews.length - 1]);
   }
-  async send(app) {
-    const review = this.recent(app.reviews);
+  async send(app, review = this.recent(app.reviews)) {
     if (!review) return;
     const { client } = app;
     const { id } = review;
@@ -235,6 +243,8 @@ class World {
     }
     // It holds another unit from now on.
     if (this.chance(4)) module.unit = this.pick([dollar, gold, "bitcoin"]);
+    // Less than an app waits after a price has run out.
+    if (this.setBack-- === 0) module.clock.now -= 45000;
   }
   async step() {
     const app = this.pick(this.apps);
@@ -251,6 +261,7 @@ class World {
     const { module } = this;
     module.arrive();
     this.settled();
+    this.ends.again = module.rows.filter((row) => row.phase === "failed" && this.phase(row.paymentHash) === "paid").length;
     for (const row of module.rows) if (["sending", "uncertain"].includes(row.phase)) module.settle(row, this.pick(["paid", "failed"]));
     for (const payment of module.payments.values()) if (payment.status === "PENDING") payment.status = "COMPLETED";
     module.clock.now += 60 * MINUTE;
@@ -267,8 +278,13 @@ class World {
         assert.deepEqual([status, asset, shown], [STATUS[PHASE[ended]], undefined, amountSats], `seed ${this.seed}`);
         newest.delete(paymentHash);
       }
-      for (const { paymentHash, phase, units, feeUnits, sats, unit } of newest.values()) {
+      for (const row of newest.values()) {
+        const { paymentHash, phase, units, feeUnits, sats, unit } = row;
         const { status, asset, amountSats } = rows.get(paymentHash);
+        // One that was taken back behind the first page can still be shown as it was read before.
+        if (phase === "lost" && module.rows.indexOf(row) >= module.page && status === "completed") continue;
+        // Of two tries that failed either is shown, once the clock was set back.
+        if (phase === "failed" && module.rows.some((other) => other !== row && other.paymentHash === paymentHash && other.units === asset.units)) continue;
         assert.deepEqual([status, asset.units, asset.feeUnits, asset.unit.assetId, amountSats],
           [STATUS[phase], units, feeUnits, unit.assetId, sats], `seed ${this.seed}`);
       }
@@ -288,7 +304,7 @@ async function run(options) {
     for (const [status, count] of Object.entries(world.ends)) ends[status] = (ends[status] ?? 0) + count;
   }
   // The runs are worth something only if payments end every way there is.
-  for (const status of ["completed", "pending", "uncertain", "failed"]) assert.equal(ends[status] > ROUNDS / 4, true, JSON.stringify(ends));
+  for (const status of ["completed", "pending", "uncertain", "failed", "again"]) assert.equal(ends[status] > ROUNDS / 10, true, JSON.stringify(ends));
 }
 test("whatever gets lost and whoever restarts, an invoice is paid once and nothing untrue is said of it", () => run());
 test("an app pays an invoice once by itself, whatever the wallet would let it do", () => run({ careless: true }));

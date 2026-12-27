@@ -115,7 +115,7 @@ export function assetWallet(routes = {}, options = {}) {
     const [, wallet] = pathname.match(/^\/wallets\/([^/]+)/) ?? [];
     calls.push({ method, path, wallet, query, body, headers });
     if (path === "/api/wallets") return [record];
-    if (path === "/api/wallets/wallet-1") return record;
+    if (path === "/api/wallets/wallet-1" && !(path in answers)) return record;
     const value = answers[path] ?? refusal("NOT_FOUND", { module: false, status: 404, message: "No route" });
     return typeof value === "function" ? value(body, query) : value;
   };

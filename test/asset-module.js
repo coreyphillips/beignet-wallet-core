@@ -33,8 +33,9 @@ export class AssetModule {
     /** The primary's price, and how long it holds one for a payment. */
     this.price = { units: 3n, sats: 5n };
     this.holds = MINUTE;
-    /** The history, newest first. */
+    /** The history, newest first, and how many rows of it one page has at most. */
     this.rows = [];
+    this.page = 100;
     this.quotes = new Map();
     this.invoices = new Map();
     this.requests = [];
@@ -156,7 +157,7 @@ export class AssetModule {
   history({ before, limit = "100" }) {
     for (const row of this.rows) this.expire(row);
     const from = before === undefined ? 0 : this.rows.findIndex((row) => `after ${row.id}` === before) + 1;
-    const rows = this.rows.slice(from, from + Math.min(Number(limit), 100));
+    const rows = this.rows.slice(from, from + Math.min(Number(limit), this.page));
     return { rows, next: from + rows.length < this.rows.length ? `after ${rows.at(-1).id}` : null };
   }
   add(row) {

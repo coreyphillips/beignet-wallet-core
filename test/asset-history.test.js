@@ -181,3 +181,88 @@ both("a request in units is no bitcoin request while the history does not answer
   const { paymentHash } = module.invoice({ sats: 700, own: true });
   assert.deepEqual((await requests()).get(paymentHash), ["request", undefined]);
 });
+
+both("a payment that has ended behind the first page shows what it took in the end", async (options) => {
+  const wallet = payingWallet({ ...options, module: withPayments(1) });
+  const { client, module } = wallet;
+  const [row] = module.rows;
+  const payment = module.payments.get(row.paymentHash);
+  row.phase = "sending";
+  payment.status = "PENDING";
+  assert.equal((await client.snapshot()).activity[0].status, "pending");
+  // Its way took a smaller fee than its price allowed.
+  Object.assign(row, { phase: "paid", feeUnits: "2", updatedAt: NOW });
+  payment.status = "COMPLETED";
+  withPayments(150, module);
+  pages(wallet);
+  const { activity } = await client.snapshot();
+  const { status, asset } = activity.find(({ paymentHash }) => paymentHash === row.paymentHash);
+  assert.deepEqual([status, asset.units, asset.feeUnits], ["completed", row.units, "2"]);
+  assert.equal(pages(wallet).length, 2);
+});
+
+/** An app that has just started on a wallet with old requests: two in units, one in bitcoin, and that many payments since. */
+async function withOldRequests(count, options) {
+  const module = new AssetModule();
+  const { client, clock } = payingWallet({ ...options, module });
+  clock.now = NOW - 1000 * 60000;
+  const hashes = [];
+  for (const amountUnits of ["1250", "600"]) hashes.push((await client.receive(await client.quoteReceive({ amountUnits }))).paymentHash);
+  hashes.push(module.invoice({ sats: 700, own: true, expiry: 600 }).paymentHash);
+  clock.now = NOW;
+  const wallet = payingWallet({ ...options, module: withPayments(count, module) });
+  // The engine keeps its invoices longer than its payments.
+  wallet.routes["/payments"] = [];
+  const units = async () => {
+    const rows = new Map((await wallet.client.snapshot()).activity.map((row) => [row.paymentHash, row]));
+    return hashes.map((hash) => rows.get(hash)).map(({ kind, status, asset }) => [kind, status, asset?.units]);
+  };
+  return { ...wallet, units };
+}
+const [EXPIRED, IN_UNITS] = [["request", "expired"], ["1250", "600", undefined]];
+
+both("an old request is shown in the unit it was made in, however far back the history names it", async (options) => {
+  for (const count of [50, 98, 99, 250]) {
+    const wallet = await withOldRequests(count, options);
+    assert.deepEqual(await wallet.units(), IN_UNITS.map((units) => [...EXPIRED, units]), `${count} payments since`);
+    assert.equal(pages(wallet).length, Math.ceil((count + 2) / 100));
+    // What no page names is bitcoin, and is not searched for again.
+    assert.deepEqual(await wallet.units(), IN_UNITS.map((units) => [...EXPIRED, units]));
+    assert.deepEqual(pages(wallet), ["first"]);
+  }
+});
+
+both("nobody says that an old request is in bitcoin before the history was read to its end", async (options) => {
+  for (const unit of [dollar, "bitcoin"]) {
+    const wallet = await withOldRequests(250, options);
+    wallet.module.unit = unit;
+    const read = wallet.routes[HISTORY];
+    wallet.routes[HISTORY] = (body, query) => (query.before === `after ${wallet.module.rows[199].id}` ? lost() : read(body, query));
+    assert.deepEqual(await wallet.units(), [null, null, null].map((units) => [...EXPIRED, units]));
+    wallet.routes[HISTORY] = read;
+    assert.deepEqual(await wallet.units(), IN_UNITS.map((units) => [...EXPIRED, units]));
+  }
+});
+
+both("an old request that is saved with the wallet is in bitcoin, and needs no search", async (options) => {
+  const { client, module, clock } = payingWallet(options);
+  module.unit = "bitcoin";
+  clock.now = NOW - 1000 * 60000;
+  const request = await client.receive(await client.quoteReceive({ amountSats: 700 }));
+  clock.now = NOW;
+  const wallet = payingWallet({ ...options, module: withPayments(250, module) });
+  Object.assign(wallet.routes, { "/payments": [], "/receive/requests": { requests: [request] } });
+  const { activity } = await wallet.client.snapshot();
+  assert.deepEqual(activity.filter((row) => row.kind === "request").map((row) => [row.amountSats, row.asset]), [[700, undefined]]);
+  assert.deepEqual(pages(wallet), ["first"]);
+});
+
+both("a request that is newer than the first page's last row needs no search", async (options) => {
+  const wallet = payingWallet({ ...options, module: withPayments(250) });
+  wallet.routes["/payments"] = [];
+  wallet.module.unit = "bitcoin";
+  const { paymentHash } = wallet.module.invoice({ sats: 700, own: true });
+  const { activity } = await wallet.client.snapshot();
+  assert.deepEqual(activity.filter((row) => row.kind === "request").map((row) => [row.paymentHash, row.asset]), [[paymentHash, undefined]]);
+  assert.deepEqual(pages(wallet), ["first"]);
+});

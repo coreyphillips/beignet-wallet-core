@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { assetMessage, buildBip21 } from "../src/index.js";
-import { NOW, SWITCH, appStore, asUnit, both, dollar, gold, lost, quoted, settle, state } from "./asset-fixture.js";
+import { NOW, SWITCH, appStore, asUnit, both, dollar, gold, lost, quoted, refusal, settle, state } from "./asset-fixture.js";
 import { ADDRESS, FOREIGN, PREIMAGE, payingWallet, said } from "./asset-module.js";
 
 // A wallet that holds an asset pays and is paid in its units. Paying is a money
@@ -355,6 +355,32 @@ both("a review from before a restart that was never sent pays nothing", async (o
   assert.equal(module.paid.length, 1);
 });
 
+both("a review that was sent before a restart is no error while nobody can say how it stands", async (options) => {
+  const { client, module, review } = await reviewed(options);
+  module.ends = "sending";
+  await client.send(review);
+  const { client: restarted, routes, record } = payingWallet({ ...options, module });
+  const daemon = (code, status) => refusal(code, { module: false, status });
+  for (const [read, look] of [[lost()], [daemon("BUSY", 503)], [daemon("UNAUTHORIZED", 401)], [record, "unsent"], [lost(), "unsent"]]) {
+    routes[RECORD] = read;
+    module.faults.look = [look];
+    const { status, message } = await restarted.send(review);
+    assert.deepEqual([status, message], ["uncertain", "The payment result is unknown. Check Activity before sending again."]);
+  }
+  module.faults.look = [];
+  routes[RECORD] = record;
+  assert.equal((await restarted.send(review)).status, "pending");
+  // A record that is read says whether there is anybody to ask.
+  for (const [answer, code] of [
+    [{ ...record, assets: false }, "ASSETS_UNAVAILABLE"], [{ ...record, lfbw: undefined }, "NOT_LFBW"], [daemon("NOT_FOUND", 404), "NOT_FOUND"],
+  ]) {
+    const other = payingWallet({ ...options, module });
+    other.routes[RECORD] = answer;
+    await assert.rejects(other.client.send(review), { code });
+  }
+  assert.equal(module.paid.length, 1);
+});
+
 both("a payment whose answer is lost is looked up by its invoice", async (options) => {
   const wallet = await reviewed(options);
   const { client, module, asked, review, invoice } = wallet;
@@ -635,6 +661,43 @@ both("an invoice another app has paid is shown with what that payment took", asy
   }
 });
 
+both("an invoice that another device has paid since a try here failed shows what that payment took", async (options) => {
+  for (const looked of [false, true]) {
+    const store = appStore();
+    const { client, module, clock, invoice, review } = await reviewed({ ...options, store });
+    module.ends = "sending";
+    await client.send(review);
+    if (looked) await client.snapshot();
+    module.settle(module.rows[0], "failed");
+    // The price has moved when it is paid.
+    clock.now += 90000;
+    Object.assign(module, { ends: "paid", price: { units: 2n, sats: 5n } });
+    const other = payingWallet({ ...options, module }).client;
+    const { asset } = await other.send(await other.prepareSend({ request: invoice.bolt11 }));
+    assert.deepEqual([review.units, asset.units], ["6000", "4000"]);
+    for (const app of [client, other, client]) {
+      const { status, asset: shown } = await only(app);
+      assert.deepEqual([status, shown], ["completed", asset]);
+    }
+    assert.deepEqual(store.rows().map((row) => row.asset), [asset]);
+    assert.deepEqual((await client.send(review)).asset, asset);
+  }
+});
+
+both("a payment counts more than a try that failed before it, whatever the clock said", async (options) => {
+  const { client, module, clock, invoice, review } = await reviewed(options);
+  module.ends = "failed";
+  await client.send(review);
+  clock.now -= 10 * MINUTE;
+  Object.assign(module, { ends: "paid", price: { units: 2n, sats: 5n } });
+  const { asset } = await client.send(await client.prepareSend({ request: invoice.bolt11 }));
+  assert.equal(asset.units, "4000");
+  for (const app of [client, payingWallet({ ...options, module }).client]) {
+    const row = await only(app);
+    assert.deepEqual([row.status, row.asset], ["completed", asset]);
+  }
+});
+
 both("a review that failed does not take the place of a later payment of its invoice", async (options) => {
   const { client, module, invoice, review } = await reviewed(options);
   module.ends = "failed";
@@ -676,6 +739,20 @@ both("a payment belongs to the wallet it was made in", async (options) => {
   assert.equal(store.rows("wallet-2").length, 0);
   assert.equal(store.rows("wallet-1").length, 1);
   await assert.rejects(client.send(review), { code: /INVALID_REVIEW|NOT_LFBW|NOT_FOUND/ });
+});
+
+both("what is asked of a wallet is not answered by another one that is chosen meanwhile", async (options) => {
+  for (const name of Object.keys(calls(payingWallet(options)))) {
+    const wallet = payingWallet(options);
+    let go;
+    wallet.routes[RECORD] = () => new Promise((resolve) => { go = () => resolve(wallet.record); });
+    const refused = assert.rejects(calls(wallet)[name](), { code: "WALLET_CHANGED" }, name);
+    await settle();
+    wallet.client.selectWallet("wallet-2");
+    go();
+    await refused;
+    assert.deepEqual(wallet.calls.filter(({ wallet: id }) => id === "wallet-2"), [], name);
+  }
 });
 
 // A request.
@@ -950,6 +1027,28 @@ both("what was reviewed in bitcoin is not paid out of an asset, nor the other wa
   module.unit = "bitcoin";
   assert.equal((await client.send(payment)).status, "completed");
   assert.deepEqual(asked("/invoice/pay-safe").length, 1);
+});
+
+both("a review in units is started only while the wallet holds that asset, and says so", async (options) => {
+  const wallet = await reviewed(options);
+  const { client, module, review } = wallet;
+  for (const unit of ["bitcoin", gold]) {
+    module.unit = unit;
+    await assert.rejects(client.send(review), { code: "INVALID_REVIEW", message: "The wallet holds another unit now. Review this payment again." });
+  }
+  module.unit = dollar;
+  // Another device has begun a switch.
+  module.switching = running();
+  await assert.rejects(client.send(review), inProgress);
+  module.switching = null;
+  for (const [fault, code] of [["unsent", /NETWORK_ERROR|ENGINE_UNAVAILABLE/], [() => said("ASSETS_STARTING", 503), "ASSETS_STARTING"]]) {
+    module.faults.state = [fault];
+    await assert.rejects(client.send(review), { name: "WalletError", code });
+  }
+  assert.equal(posts(wallet, SEND).length, 0);
+  // None of it has spent the review.
+  assert.equal((await client.send(review)).status, "completed");
+  assert.equal(module.paid.length, 1);
 });
 
 both("an invoice paid in units is not paid again in bitcoin", async (options) => {

@@ -155,6 +155,26 @@ test("a request of the preview can go unpaid, or be paid and taken back", async 
   }
 });
 
+test("a request that the preview has no room left for is not paid, and runs out", async () => {
+  const { client, clock } = preview();
+  const [total, room] = await balanceOf(client);
+  const requests = [];
+  for (const amountUnits of [String(room), "1500"]) requests.push(await client.receive(await client.quoteReceive({ amountUnits })));
+  const standing = async () => {
+    const { activity } = await client.snapshot();
+    return requests.map(({ paymentHash }) => activity.find((row) => row.paymentHash === paymentHash).status);
+  };
+  clock.now += 5000;
+  assert.deepEqual(await standing(), ["completed", "pending"]);
+  clock.now += 595000;
+  assert.deepEqual(await standing(), ["completed", "expired"]);
+  assert.equal((await client.getReceiveStatus(requests[1])).phase, "waiting");
+  // Room that comes later pays none that is over.
+  await client.send(await client.prepareSend({ request: "demo" }));
+  assert.deepEqual(await standing(), ["completed", "expired"]);
+  assert.deepEqual(await balanceOf(client), [total + room - 2533n, 2533n]);
+});
+
 test("a preview that holds bitcoin asks for bitcoin by an invoice alone", async () => {
   const { client } = preview({ unit: null });
   const request = await client.receive(await client.quoteReceive({ amountSats: 5000 }));
@@ -203,7 +223,7 @@ test("the preview says no where a real wallet does, in the same words", async ()
     for (const input of [
       ...(unit === "bitcoin" ? [] : [{}]), { amountSats: 5000 }, { amountUnits: "1250" }, { amountSats: 5000, amountUnits: "1250" },
       { amountUnits: "0" }, { amountUnits: "1.5" }, { amountUnits: "18446744073709551615" }, { amountUnits: "1250", mode: "offline" },
-      { amountSats: 5000, mode: "offline" }, { amountSats: 5000, mode: "later" },
+      { amountSats: 5000, mode: "offline" }, { amountSats: 5000, mode: "later" }, { amountSats: 5000000 },
     ]) await same((one) => one.quoteReceive(input), JSON.stringify(input));
     await same((one) => one.prepareDrain({ address: ADDRESS }), "a drain");
   }

@@ -378,6 +378,9 @@ function paymentRow(entry, hash, engine) {
     asset: { ...readAssetPart(entry), ...(lost ? { lost: true } : {}) },
   };
 }
+/** Whether one try of a payment came after another. None comes after the one that has paid, whatever the clock said. */
+export const isLater = (one, other) =>
+  (one.phase === "paid") === (other.phase === "paid") ? one.at > other.at : one.phase === "paid";
 /**
  * Folds the module's history into a read's rows, by row ID. The engine lists an
  * asset payment too, in sats and under the same payment hash, and a switch by
@@ -388,7 +391,7 @@ export function mergeAssetHistory(rows, history) {
   const seen = new Set();
   const entries = listOf(history, "rows")
     .filter((entry) => countOrNull(entry?.at) > 0)
-    .sort((a, b) => b.at - a.at);
+    .sort((a, b) => isLater(b, a) - isLater(a, b));
   for (const entry of entries) {
     let row;
     if (entry.kind === "switch") {
