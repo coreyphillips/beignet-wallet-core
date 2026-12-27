@@ -50,10 +50,16 @@ export function retainedKeys(lf) {
 const keySet = (primaryPubkey) =>
 	new Set(Array.isArray(primaryPubkey) ? primaryPubkey : primaryPubkey ? [primaryPubkey] : []);
 
-/** The wallet's channels with its primary (or any of several), live ones only. */
+/**
+ * The channels that hold bitcoin. One that carries an asset takes no payment in
+ * bitcoin, and the sats under its units are in no figure of the wallet.
+ */
+export const bitcoinChannels = (channels) => (channels || []).filter((c) => c.auxiliary !== true);
+
+/** The wallet's bitcoin channels with its primary (or any of several), live ones only. */
 export function primaryChannels(channels, primaryPubkey) {
 	const keys = keySet(primaryPubkey);
-	return (channels || []).filter((c) => keys.has(c.peerPubkey) && !CLOSED.has(c.state));
+	return bitcoinChannels(channels).filter((c) => keys.has(c.peerPubkey) && !CLOSED.has(c.state));
 }
 
 /**

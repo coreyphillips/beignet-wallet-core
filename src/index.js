@@ -2,6 +2,7 @@ import { parsePrimaryUri, parsePrimaryFallback } from "./primary-uri.js";
 export { parsePrimaryUri, parsePrimaryFallback } from "./primary-uri.js";
 import { parsePayment, buildBip21 } from "./payment-uri.js";
 import {
+  bitcoinChannels,
   lfbwStatus,
   planInvoice,
   homeChannel,
@@ -19,6 +20,30 @@ import {
   fundingOutcome,
   describeFunding,
 } from "./direct-funding.js";
+import {
+  MAX_DECIMALS,
+  MAX_UNITS,
+  WHOLE_UNITS_NOTE,
+  assetMessage,
+  fillAsset,
+  keepAsset,
+  keepSwitch,
+  learnAsset,
+  learnAssets,
+  listOf,
+  mergeAssetHistory,
+  nameAsset,
+  nameAssets,
+  readAsset,
+  readAssetPart,
+  readConversion,
+  readState,
+  switchRow,
+  unitsOrNull,
+} from "./assets.js";
+import { DEMO_ASSETS, demoHolding } from "./demo-assets.js";
+import { cleanText } from "./text.js";
+export { DEMO_ASSETS, assetMessage };
 export {
   parsePayment,
   btcStringToSats,
@@ -39,6 +64,8 @@ export const LIGHTNING_FEE_HEADROOM_SATS = 10;
 export const DEFAULT_PRIMARY_URI =
   "025501f56b72e7b999443b836ae1bff4c6fff514943d3f6677302a9189949bd99c@ulyeemszaigzrvpjcjcby4ehibrvsuqi5sq4dmmew2urk2nse5f7spid.onion:9102";
 const MAX_SATS = 2_100_000_000_000_000;
+/** How long a snapshot waits for the wallet's assets once it has the bitcoin part. */
+const ASSET_WAIT_MS = 5000;
 const FUNDING_SETUP_STATES = new Set([
   "SENT_FUNDING_CREATED",
   "SENT_FUNDING_SIGNED",
@@ -103,6 +130,43 @@ export function parseSats(input) {
   return n;
 }
 export const formatSats = (n) => parseSats(n).toLocaleString("en-US");
+// The decimals an amount is read or shown with. None known is whole units.
+const placesOf = (decimals) => {
+  const places = decimals ?? 0;
+  requires(
+    Number.isInteger(places) && places >= 0 && places <= MAX_DECIMALS,
+    `An asset has 0 to ${MAX_DECIMALS} decimals.`,
+    "INVALID_PARAMS",
+  );
+  return places;
+};
+/**
+ * An amount of an asset as people type it, as the exact decimal string of its
+ * units. Never through a number, which holds no more than 2^53. `decimals` is
+ * the asset's, or null when it names none: the amount is then whole units.
+ */
+export function parseUnits(input, decimals) {
+  const places = placesOf(decimals);
+  const [, whole = "", part = ""] =
+    (typeof input === "string" && /^(\d+|\d{1,3}(?:,\d{3})+)?(?:\.(\d*))?$/.exec(input.trim())) || [];
+  requires(whole || part, "Enter an amount.", "INVALID_AMOUNT");
+  requires(
+    part.length <= places,
+    places ? `Enter at most ${places} decimals.` : "Enter a whole number of units.",
+    "INVALID_AMOUNT",
+  );
+  const units = (whole.replace(/,/g, "") + part.padEnd(places, "0")).replace(/^0+(?=\d)/, "");
+  requires(units.length <= 20 && BigInt(units) <= MAX_UNITS, "That is more than an asset can have.", "INVALID_AMOUNT");
+  return units;
+}
+/** Units as an amount of their asset, with every decimal it has. */
+export function formatUnits(units, decimals) {
+  const places = placesOf(decimals);
+  requires(unitsOrNull(units) !== null, "Units are a whole number in a string.", "INVALID_AMOUNT");
+  const digits = units.padStart(places + 1, "0");
+  const whole = digits.slice(0, digits.length - places).replace(/\B(?=(\d{3})+$)/g, ",");
+  return places ? `${whole}.${digits.slice(-places)}` : whole;
+}
 const positiveSats = (value) => {
   const n = parseSats(value);
   if (!n)
@@ -148,7 +212,8 @@ function payAllRecord(value) {
   );
   return Object.fromEntries(Object.entries(fields).map(([key, value]) => [key, value.toString()]));
 }
-function keptBalance(channels, debitSats) {
+function keptBalance(all, debitSats) {
+  const channels = bitcoinChannels(all);
   const localSats = channels.reduce(
     (sum, channel) => sum + integerField(channel.localBalanceSats, "channel balance"), 0,
   );
@@ -231,17 +296,8 @@ const boundedDescription = (value) => text(value).trim().slice(0, 256);
 // character, and Beignet 0.41.0 refuses one that does
 // (coreyphillips/beignet#2074). A note typed on a phone can hold a line
 // break, or a joined emoji (U+200D, a format character), so line breaks and
-// tabs become a space and the rest are left out. A cut that would end on half
-// of a surrogate pair drops that half too.
-const receiveDescription = (value) => {
-  let description = text(value)
-    .replace(/[\t\n\v\f\r\u0085\u2028\u2029]+/g, " ")
-    .replace(/\p{C}/gu, "")
-    .trim()
-    .slice(0, 256);
-  if (/[\uD800-\uDBFF]$/.test(description)) description = description.slice(0, -1);
-  return description.trimEnd();
-};
+// tabs become a space and the rest are left out.
+const receiveDescription = (value) => cleanText(value, 256);
 const receiveFee = (amount, flat, ppm) =>
   Number(
     BigInt(integerField(flat, "receive fee")) +
@@ -607,6 +663,7 @@ export function mergeActivity(
     transactions = [],
     channels = [],
     sentTxids = [],
+    assetHistory = [],
   },
   now = Date.now(),
 ) {
@@ -643,20 +700,26 @@ export function mergeActivity(
     const kind = p.direction === "INCOMING" ? "received" : "sent";
     const id = `payment:${p.paymentHash}`;
     const payAll = payAllRecord(p.payAll);
+    // Asset units moved, and what an outgoing payment lists as its amount and
+    // fee is the bitcoin that carried them, never what was paid.
+    const inUnits = p.auxiliary === true;
+    const amountSats = inUnits && kind === "sent" ? p.auxiliaryValueSats ?? 0 : p.amountSats;
+    const feeSats = inUnits ? null : p.feeSats;
     const next = {
       id,
       kind,
       title: kind === "received" ? "Payment received" : "Payment sent",
       description: text(p.metadata?.description),
-      amountSats: payAll ? msatFloor(BigInt(payAll.deliveredMsat)) : integerField(p.amountSats, "payment amount"),
-      feeSats: payAll ? msatCeil(BigInt(payAll.feeMsat)) : p.feeSats == null ? 0 : integerField(p.feeSats, "payment fee"),
-      feeKnown: !!payAll || p.feeSats != null,
+      amountSats: payAll ? msatFloor(BigInt(payAll.deliveredMsat)) : integerField(amountSats, "payment amount"),
+      feeSats: payAll ? msatCeil(BigInt(payAll.feeMsat)) : feeSats == null ? 0 : integerField(feeSats, "payment fee"),
+      feeKnown: !!payAll || feeSats != null,
       ...(payAll ? { payAll } : {}),
       feeEstimated: !!payAll && activityStatus(p.status) !== "completed",
       status: activityStatus(p.status),
       timestamp: asTime(p.completedAt || p.createdAt),
       reference: p.paymentHash,
       paymentHash: p.paymentHash,
+      ...(inUnits ? { asset: readAssetPart() } : {}),
     };
     const previous = rows.get(id);
     if (!previous || next.timestamp >= previous.timestamp) rows.set(id, next);
@@ -700,6 +763,7 @@ export function mergeActivity(
       reference: i.paymentHash,
       paymentHash: i.paymentHash,
       ...(receiveRequest ? { receiveRequest } : {}),
+      ...(i.auxiliary === true ? { asset: readAssetPart() } : {}),
     });
   }
   for (const tx of transactions) {
@@ -740,6 +804,7 @@ export function mergeActivity(
       ...(dropped ? { dropped: true } : {}),
     });
   }
+  mergeAssetHistory(rows, assetHistory);
   return [...rows.values()].sort(
     (a, b) => b.timestamp - a.timestamp || a.id.localeCompare(b.id),
   );
@@ -917,11 +982,27 @@ function ledgerRow(raw) {
     if (receiveRequest) row.receiveRequest = receiveRequest;
     const receiveStatus = ledgerReceiveStatus(raw.receiveStatus);
     if (receiveStatus) row.receiveStatus = receiveStatus;
+    if (raw.asset !== undefined) row.asset = readAssetPart(raw.asset);
+    const conversion = readConversion(raw.conversion);
+    if (conversion?.id) row.conversion = conversion;
     return row;
   } catch {
     return null;
   }
 }
+
+/** What the wallet knew of a row and a read leaves out: exact pay-all amounts, drain progress, an asset, a switch. */
+const keepKnown = (row, previous) =>
+  keepSwitch(keepAsset(keepPayAll(keepDrain(row, previous), previous), previous), previous);
+
+/**
+ * A row whose own record has the last word, so that it undoes one the wallet
+ * showed as completed: a composite whose transaction was dropped, units a payer
+ * took back on chain, and a switch, unless its result is not known.
+ */
+const overturns = (row) =>
+  row.status !== "completed" &&
+  (droppedChannelSend(row) || row.asset?.lost === true || (!!row.conversion && row.status !== "uncertain"));
 
 /**
  * Fold one read into what the wallet already knew. `known` is the wallet's
@@ -943,9 +1024,9 @@ function restoreActivity(known, read) {
     // Drain progress comes from the durable coordinator, including a shallow
     // reorg or completed cancellation. Its current settlement state wins.
     // So does a dropped composite: only its record's stage completed it.
-    if (previous && row.status !== "completed" && !row.drain && !droppedChannelSend(row))
+    if (previous && row.status !== "completed" && !row.drain && !overturns(row))
       return { ...previous };
-    return keepPayAll(keepDrain(row, previous), previous);
+    return keepKnown(row, previous);
   });
   const kept = [...known.values()]
     .filter((row) => !ids.has(row.id) && !references.has(row.reference))
@@ -1232,6 +1313,7 @@ function publicWallet(rec) {
     name: text(rec.name),
     network: rec.network,
     status: rec.status || (rec.running ? "running" : "stopped"),
+    ...(rec.assets === true ? { assets: true } : {}),
     ...(rec.lfbw
       ? {
           lfbw: {
@@ -1309,6 +1391,16 @@ function publicOffer(offer) {
 const requires = (condition, message, code) => {
   if (!condition) throw new WalletError(message, code);
 };
+/** The answers of these reads after `ms` at most. One that is late by then is an error. */
+async function answersWithin(reads, ms) {
+  let timer;
+  const late = new Promise((resolve) => {
+    timer = setTimeout(() => resolve({ error: { code: "ASSETS_TIMEOUT" } }), ms);
+  });
+  const answers = await Promise.all(reads.map((read) => Promise.race([read, late])));
+  clearTimeout(timer);
+  return answers;
+}
 const validateReceiveMode = (mode) =>
   requires(
     mode === undefined || mode === "unified" || mode === "offline",
@@ -1348,6 +1440,10 @@ export class WalletClient {
     this._fundingRouteMissing = null;
     // Whether this wallet's saved requests have been read since it was opened.
     this._receiveRegistryRead = false;
+    // What the asset module last said this wallet holds, and what is known of
+    // each asset it has named.
+    this._assetState = null;
+    this._knownAssets = new Map();
     this._epoch = 0;
     // Completed activity per wallet, what the wallet has shown and must never
     // show less than (wallet-core #19). Keyed by wallet id, so selectWallet
@@ -1416,7 +1512,7 @@ export class WalletClient {
     for (const row of rows) {
       // A dropped composite is no longer a completed payment. Kept, its
       // completed row would come back once the engine stops listing it.
-      if (droppedChannelSend(row)) {
+      if (overturns(row)) {
         for (const [id, saved] of ledger)
           if (id === row.id || saved.reference === row.reference) {
             ledger.delete(id);
@@ -1426,11 +1522,12 @@ export class WalletClient {
       }
       if (row.status !== "completed" && !row.drain) continue;
       const { receiveStatusUnavailable, ...read } = row;
-      let final = keepPayAll(keepDrain(read, ledger.get(row.id)), ledger.get(row.id));
+      let final = keepKnown(read, ledger.get(row.id));
       // Replace a locally submitted row with its engine identity. Otherwise
       // pruning that engine read would restore both copies of the payment.
       for (const [id, saved] of ledger) {
         if (id !== row.id && (saved.reference === row.reference ||
+          (final.conversion?.txid && final.conversion.txid === saved.txid) ||
           final.drain?.txids.includes(saved.txid))) {
           final = keepPayAll(final, saved);
           ledger.delete(id);
@@ -1460,6 +1557,8 @@ export class WalletClient {
     this._receiveStatusCache.clear();
     this._savedReceiveRequests = [];
     this._receiveRegistryRead = false;
+    this._assetState = null;
+    this._knownAssets.clear();
   }
   _assertEpoch(epoch) {
     requires(
@@ -1526,7 +1625,8 @@ export class WalletClient {
         `Wallet host request failed (${response.status}).`;
       throw new WalletError(
         raw.split(this.connection.token).join("[redacted]"),
-        envelope?.error?.code || "HOST_ERROR",
+        // A refusal by one of the daemon's modules is wrapped in the daemon's.
+        text(envelope?.error?.extension?.code) || envelope?.error?.code || "HOST_ERROR",
         response.status,
       );
     }
@@ -1884,9 +1984,62 @@ export class WalletClient {
     );
     return record;
   }
+  /** Asks the asset module. A refusal keeps its code and gets this package's words. */
+  async _asset(path) {
+    try {
+      return await this._get(`/x/assets${path}`);
+    } catch (error) {
+      throw new WalletError(assetMessage(error.code), error.code, error.status);
+    }
+  }
+  /**
+   * Starts a snapshot's two reads of the asset module, once the wallet's record
+   * names one. Neither of them rejects: each answers with a value or an error.
+   */
+  _askAssets(record) {
+    const ask = (path) =>
+      record
+        .then((rec) => (rec.assets === true ? this._asset(path) : null))
+        .then((value) => ({ value }), (error) => ({ error }));
+    return [ask("/state"), ask("/history")];
+  }
+  /**
+   * The asset part of a snapshot. A balance that did not read is not known:
+   * never 0, and never the bitcoin that lies under the units.
+   */
+  _assetPart({ value, error }, balance) {
+    const read = error ? { code: error.code } : readState(value);
+    const told = read.unit !== undefined;
+    const known = this._knownAssets;
+    if (read.unit) {
+      read.unit = fillAsset(read.unit, known.get(read.unit.assetId));
+      known.set(read.unit.assetId, read.unit);
+    }
+    const onChain = read.onChain ? read.onChain.map((part) => nameAsset(part, known)) : null;
+    // Its running switch is named as a row's is.
+    nameAssets([read], known);
+    if (told) this._assetState = read;
+    // Without the module's word, the engine's own balance still shows a
+    // channel that units lie in.
+    const holding = balance.assetChannelSats !== undefined || balance.assetChannelClosingSats !== undefined;
+    const unit = this._assetState?.unit ?? (!told && holding ? "unknown" : null);
+    const { code } = read;
+    const conversion = "conversion" in read ? read.conversion : this._assetState?.conversion ?? undefined;
+    const stopped = { maxUnits: null, reason: code };
+    return {
+      unit,
+      ...(unit || !told ? { assetBalance: read.balance ?? null } : {}),
+      ...(unit ? { assetSend: read.send ?? stopped, assetReceive: read.receive ?? stopped } : {}),
+      ...(!onChain || onChain.length ? { assetsOnChain: onChain } : {}),
+      ...(code ? { assetError: { code, message: assetMessage(code) } } : {}),
+      ...(conversion !== undefined ? { conversion } : {}),
+    };
+  }
   async snapshot() {
     const epoch = this._epoch;
     const walletId = this.connection.walletId;
+    const record = this._record();
+    const assetReads = this._askAssets(record);
     const [
       ledger,
       rec,
@@ -1905,7 +2058,7 @@ export class WalletClient {
       fundingsReceived,
     ] = await Promise.all([
       this._ledgerFor(walletId),
-      this._record(),
+      record,
       this._get("/info"),
       this._get("/balance"),
       this._get("/liquidity"),
@@ -1972,7 +2125,12 @@ export class WalletClient {
     const channelSends = config?.channelSendAvailable === true
       ? await this._get("/channel-send/list").catch(() => [])
       : [];
+    const [assetState, assetHistory] =
+      rec.assets === true ? await answersWithin(assetReads, ASSET_WAIT_MS) : [];
     this._assertEpoch(epoch);
+    learnAssets([...ledger.values()], this._knownAssets);
+    const assets = assetState ? this._assetPart(assetState, balance) : null;
+    const inBitcoin = bitcoinChannels(channels);
     // Canonical Lightning already includes disconnected/restore-held NORMAL balances;
     // splicingSats is a separate daemon bucket. Only add genuinely funded openings.
     // A dropped funding will not confirm, so its channel is not opening on it.
@@ -1981,7 +2139,7 @@ export class WalletClient {
     );
     // A disconnected opening is not in the Lightning balance either, so it
     // counts here too where the channel list says it is one.
-    const openingSats = channels
+    const openingSats = inBitcoin
       .filter(
         (c) =>
           currentFundingLocked(c) === false &&
@@ -2089,7 +2247,7 @@ export class WalletClient {
           unconfirmedFunding,
         )} sats are in a transfer that has not confirmed yet. You can send now. Bitcoin address payments complete after confirmation.`,
       );
-    if (channels.some((c) => c.restoreRecencyUnproven || c.fundingUnaccounted))
+    if (inBitcoin.some((c) => c.restoreRecencyUnproven || c.fundingUnaccounted))
       notes.push(
         "Some funds are held while the wallet verifies its latest state. Still in your total.",
       );
@@ -2099,6 +2257,14 @@ export class WalletClient {
           ? "Funds at a node that is no longer one of your primaries remain in your total."
           : "Funds with your previous primary remain in your total.",
       );
+    if (assets?.unit && !assets.assetBalance)
+      notes.push(`Your asset balance is not known right now. ${assets.assetError.message}`);
+    else if (assets?.unit?.decimals === null)
+      notes.push(WHOLE_UNITS_NOTE);
+    if (assets?.assetsOnChain)
+      notes.push("Some of your assets are on chain, outside your channel. They are not in your balance.");
+    else if (assets?.assetsOnChain === null && !assets.assetError)
+      notes.push("What you have of assets on chain is not known right now.");
     for (const saved of [...ledger.values()].filter(row => row.drain && row.status === "uncertain")) {
       try {
         const progress = drainRecord(await this._request(`/wallets/${encodeURIComponent(walletId)}/api/drain?requestId=${encodeURIComponent(saved.drain.requestId)}`));
@@ -2148,6 +2314,7 @@ export class WalletClient {
               .map((row) => row.txid)
               .filter(Boolean),
           ],
+          assetHistory: assetHistory?.value,
         },
         this._now(),
       ).filter((row) => !row.txid || !journalTxids.has(row.txid)),
@@ -2176,11 +2343,24 @@ export class WalletClient {
           (row) => row.walletId !== walletId || !failed.has(row.channelSend?.id),
         );
     }
+    // The history lists the switches that have ended, and the balance's read
+    // the one that has not.
+    const running = assets?.conversion;
+    if (running?.id && !activity.some((row) => row.id === `switch:${running.id}`))
+      activity.push(switchRow(running, ledger.get(`switch:${running.id}`)?.timestamp ?? this._now()));
+    // A switch takes the place of its transaction, also when only the ledger
+    // still knows of it.
+    const switchTxids = new Set(
+      [...ledger.values(), ...activity].flatMap((row) => row.conversion?.txid ?? []),
+    );
+    activity = activity.filter((row) => row.conversion || !switchTxids.has(row.txid));
     // What the wallet already knew joins the read before the saved requests
     // are reconciled, so a remembered receipt marks its request paid and a
     // remembered coin is folded into its request like a freshly read one.
     const restored = restoreActivity(ledger, activity);
     restored.rows = restored.rows.filter((row) => row.drain || !row.txid || !journalTxids.has(row.txid) || journal.some((entry) => entry.id === row.id));
+    learnAssets(restored.rows, this._knownAssets);
+    nameAssets(restored.rows, this._knownAssets);
     activity = await this._reconcileReceiveActivity({
       activity: restored.rows,
       savedRequests,
@@ -2219,7 +2399,7 @@ export class WalletClient {
           `${this.connection.walletId}:${payment.paymentHash}`,
         );
     const wallet = publicWallet(rec);
-    const candidates = channels.filter(channel => channel.forceCloseAvailable === true);
+    const candidates = inBitcoin.filter(channel => channel.forceCloseAvailable === true);
     const forceCloseChannelId = candidates.length === 1 ? candidates[0].channelId : undefined;
     const reservations = channels.flatMap((channel) => {
       const reservation = publicReservation(channel.ffor);
@@ -2237,7 +2417,7 @@ export class WalletClient {
     // Reads may overlap while receipt reconciliation or storage is pending.
     // What this call returns must retain the exact facts learned meanwhile.
     for (let index = 0; index < rows.length; index++)
-      rows[index] = keepPayAll(keepDrain(rows[index], ledger.get(rows[index].id)), ledger.get(rows[index].id));
+      rows[index] = keepKnown(rows[index], ledger.get(rows[index].id));
     const idsAfterSave = new Set(rows.map(row => row.id));
     for (const saved of ledger.values())
       if (saved.drain && !idsAfterSave.has(saved.id)) rows.push(clone(saved));
@@ -2282,6 +2462,7 @@ export class WalletClient {
             primariesReceiveTarget: policy.receiveTarget,
           }
         : {}),
+      ...assets,
       notes,
       updatedAt: this._now(),
       demo: false,
@@ -3807,7 +3988,8 @@ export class WalletClient {
         (row) => row.paymentHash === request.paymentHash,
       );
       // Self-pay/outgoing records remain separate; never relabel them as income.
-      if (existing?.kind === "sent") continue;
+      // Nor units their payer took back, whatever the engine's record says.
+      if (existing?.kind === "sent" || existing?.asset?.lost) continue;
       const observation = cache.get(request.paymentHash);
       const status = observation?.status;
       const received = status && status.phase !== "waiting";
@@ -4277,6 +4459,25 @@ export class WalletClient {
     requires(policy, "The wallet did not return its primaries.", "PRIMARIES_UNAVAILABLE");
     return policy;
   }
+  /**
+   * The assets this wallet can switch to, as its primary offers them. Two
+   * assets can share a name, so only an ID says which one is meant.
+   */
+  async listAssets() {
+    const epoch = this._epoch;
+    const rec = await this._record();
+    requires(rec.assets === true, assetMessage("ASSETS_UNAVAILABLE"), "ASSETS_UNAVAILABLE");
+    const answer = await this._asset("/assets");
+    this._assertEpoch(epoch);
+    requires(Array.isArray(answer) || Array.isArray(answer?.assets), assetMessage("INVALID_RESPONSE"), "INVALID_RESPONSE");
+    const assets = new Map();
+    for (const unit of listOf(answer, "assets").map(readAsset))
+      if (unit && !assets.has(unit.assetId)) {
+        assets.set(unit.assetId, unit);
+        learnAsset(unit, this._knownAssets);
+      }
+    return [...assets.values()];
+  }
   async _writePrimaries(path, body) {
     const epoch = this._epoch;
     await this._requirePrimariesAvailable();
@@ -4335,7 +4536,11 @@ export class WalletClient {
 const DEMO_FEE_RATES = { fast: 4, normal: 3, slow: 2, minimum: 1 };
 const DEMO_SPLICE_WEIGHT = 466;
 export class DemoWalletClient {
-  constructor() {
+  /**
+   * `unit` previews a wallet that can hold assets: one of DEMO_ASSETS by its
+   * ID, or null for bitcoin. Left out, the preview knows no assets.
+   */
+  constructor({ unit } = {}) {
     this.demo = true;
     this.connection = { url: "demo:", token: "", walletId: "demo-wallet" };
     this.wallet = {
@@ -4412,6 +4617,23 @@ export class DemoWalletClient {
         reference: "demo-sent-4",
       },
     ];
+    if (unit !== undefined) this._previewAssets(unit);
+  }
+  _previewAssets(assetId) {
+    this._unit = assetId === null ? null : DEMO_ASSETS.find((asset) => asset.assetId === assetId);
+    requires(this._unit !== undefined, "Choose one of the preview's assets.", "INVALID_PARAMS");
+    this.wallet.assets = true;
+    if (!this._unit) return;
+    const { balance, rows } = demoHolding(this._unit, Date.now());
+    this._assetBalance = balance;
+    this._balance = 0;
+    this._looseBalance = 0;
+    const bought = rows[rows.length - 1].timestamp;
+    this._activity = [...rows, ...this._activity.filter((row) => row.timestamp < bought)];
+  }
+  async listAssets() {
+    requires(this.wallet.assets, assetMessage("ASSETS_UNAVAILABLE"), "ASSETS_UNAVAILABLE");
+    return clone(DEMO_ASSETS);
   }
   async getConfig() {
     return {
@@ -4563,6 +4785,7 @@ export class DemoWalletClient {
   }
   async snapshot() {
     const policy = this._policy();
+    const held = this._unit ? this._assetBalance : null;
     return {
       wallet: clone(this.wallet),
       balance: {
@@ -4577,7 +4800,7 @@ export class DemoWalletClient {
           closingSats: 0,
           erroredSats: 0,
         },
-        receivableSats: 715350,
+        receivableSats: held ? 0 : 715350,
       },
       activity: clone(this._activity),
       primary: {
@@ -4589,9 +4812,18 @@ export class DemoWalletClient {
       primaries: policy.primaries,
       primariesThresholdSat: policy.thresholdSat,
       primariesReceiveTarget: policy.receiveTarget,
-      notes: this._looseBalance ? [
-        `${formatSats(this._looseBalance)} sats are arriving. They will become available after confirmation.`,
-      ] : [],
+      ...(this.wallet.assets ? { unit: clone(this._unit), conversion: null } : {}),
+      ...(held ? {
+        assetBalance: clone(held),
+        assetSend: { maxUnits: held.availableUnits },
+        assetReceive: { maxUnits: held.receivableUnits },
+      } : {}),
+      notes: [
+        ...(this._looseBalance ? [
+          `${formatSats(this._looseBalance)} sats are arriving. They will become available after confirmation.`,
+        ] : []),
+        ...(held && this._unit.decimals === null ? [WHOLE_UNITS_NOTE] : []),
+      ],
       updatedAt: Date.now(),
       demo: true,
     };
@@ -4954,6 +5186,7 @@ export class EmbeddedWalletClient extends WalletClient {
           ? "The local wallet engine is unavailable. Unlock it and refresh."
           : "The local wallet did not confirm the result. Check Activity before attempting this action again.");
       const code =
+        text(error?.extensionCode) ||
         text(error?.code) ||
         (readOnly ? "ENGINE_UNAVAILABLE" : "RESULT_UNCERTAIN");
       throw new WalletError(
