@@ -2221,8 +2221,11 @@ export class WalletClient {
       this._assetRows.set(walletId, { rows: new Map(), missing: new Map(), absent: new Set(), search: null });
     return this._assetRows.get(walletId);
   }
-  /** Keeps what the module's history says of payments, for the reads that leave them out. */
-  /** Of several tries of a payment the last read that names one tells, and there the first page. */
+  /**
+   * Keeps what the module's history says of payments, for the reads that leave
+   * them out. Of several tries of a payment the last read that names one tells,
+   * and there the first page.
+   */
   _rememberRows(walletId, read, history) {
     const { rows } = this._rowsKnown(walletId);
     for (const [paymentHash, row] of newestRows(listOf(history, "rows")))
@@ -3649,7 +3652,8 @@ export class WalletClient {
    * that is not known may still start until its quote has run out.
    */
   _hearPayment(sent, said, asked) {
-    if (sent.told && !isOpen(sent.phase)) return;
+    // Answers can overtake each other: an invoice that has been paid stays so.
+    if (sent.phase === "paid" || (sent.told && !isOpen(sent.phase))) return;
     const own = said?.quoteId === sent.review.id;
     if (own || said?.phase === "paid" || (!sent.told && said && said.phase !== "failed")) {
       const { phase, cost } = said;
@@ -3657,8 +3661,8 @@ export class WalletClient {
       Object.assign(sent, { phase, old: false });
       if (cost) sent.cost = { ...cost, unit: fillAsset(cost.unit, sent.review.unit) };
     } else if (!sent.told) {
-      if (asked >= sent.review.expiresAt + START_MARGIN_MS) sent.phase = "failed";
-      else if (sent.phase) Object.assign(sent, { phase: "uncertain", cost: costOf(sent.review) });
+      const over = asked >= sent.review.expiresAt + START_MARGIN_MS;
+      if (over || sent.phase) Object.assign(sent, { phase: over ? "failed" : "uncertain", old: true, cost: costOf(sent.review) });
     }
   }
   /**

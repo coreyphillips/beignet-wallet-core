@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { appStore, both, dollar, gold, lost } from "./asset-fixture.js";
+import { appStore, both, dollar, gold, lost, settle } from "./asset-fixture.js";
 import { AssetModule, numbered, payingWallet } from "./asset-module.js";
 
 // An invoice whose first try failed here, and that another device pays at another price.
@@ -177,5 +177,46 @@ both("a try from here that another one has followed has failed, though nobody sa
     const next = here.client.prepareSend({ request: invoice.bolt11 });
     if (ends === "sending") await assert.rejects(next, { code: "ALREADY_PAID" }, order);
     else assert.equal((await next).unit.assetId, dollar.assetId, order);
+  }
+});
+
+both("a try that never came in lends its units to no other one, whichever answer is heard last", async (options) => {
+  for (const ends of ["paid", "sending"]) for (const failed of [false, true]) for (const late of [0, 200000]) {
+    const module = new AssetModule();
+    const store = appStore();
+    const { bolt11, paymentHash } = module.invoice({ sats: null, expiry: 30 * 24 * 3600 });
+    const [here, there] = [payingWallet({ ...options, module, store }), payingWallet({ ...options, module })];
+    const pay = async (amountUnits, as) => {
+      module.ends = as;
+      await there.client.send(await there.client.prepareSend({ request: bolt11, amountUnits }));
+    };
+    const shown = ({ activity }) => {
+      const { status, asset } = activity.find((row) => row.paymentHash === paymentHash);
+      return [status, asset.units];
+    };
+    if (failed) await pay("9000", "failed");
+    const review = await here.client.prepareSend({ request: bolt11, amountUnits: "6000" });
+    const again = async () => { const { status, asset } = await here.client.send(review); return [status, asset.units]; };
+    module.faults = { start: ["unsent"] };
+    assert.deepEqual(await again(), ["uncertain", "6000"]);
+    module.clock.now += late;
+    // A refresh asks for this payment before the other device pays, and for the engine's list after that.
+    const held = [];
+    const wait = () => new Promise((resolve) => held.push(resolve));
+    const list = here.routes["/payments"];
+    here.routes["/payments"] = async () => wait().then(list);
+    module.faults = { look: [async (run) => { const answer = run(); await wait(); return answer; }] };
+    const refresh = here.client.snapshot();
+    await settle();
+    here.routes["/payments"] = list;
+    await pay("4000", ends);
+    assert.deepEqual(await again(), [ends === "paid" ? "completed" : "pending", "4000"]);
+    module.settle(module.rows[0], "paid");
+    for (const go of held) go();
+    const [status, units] = shown(await refresh);
+    assert.deepEqual([status, units === "6000"], ["completed", false], `the other one ${ends}`);
+    assert.equal(store.rows().some(({ asset }) => asset?.units === "6000"), false);
+    assert.deepEqual(await again(), ends === "sending" && late ? ["failed", "6000"] : ["completed", "4000"]);
+    assert.deepEqual(shown(await here.client.snapshot()), ["completed", "4000"]);
   }
 });
