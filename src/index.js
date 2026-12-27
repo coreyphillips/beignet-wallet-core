@@ -1324,6 +1324,7 @@ function publicWallet(rec) {
     id: rec.id,
     name: text(rec.name),
     network: rec.network,
+    ...(typeof rec.firstOpenBackupPending === "boolean" ? { firstOpenBackupPending: rec.firstOpenBackupPending } : {}),
     status: rec.status || (rec.running ? "running" : "stopped"),
     ...(rec.assets === true ? { assets: true } : {}),
     ...(rec.lfbw
@@ -1688,7 +1689,10 @@ export class WalletClient {
     return records.filter((r) => r.lfbw?.enabled).map(publicWallet);
   }
   async getConfig() {
-    return this._request("/api/config");
+    const value = await this._request("/api/config");
+    // Kept for `_hostConfig`: the snapshot after it need not ask again.
+    this._configCache = { at: this._now(), value: value || {} };
+    return value;
   }
   async getRecoveryPhrase() {
     const epoch = this._epoch;
@@ -1753,12 +1757,23 @@ export class WalletClient {
     primaryUri,
     electrum,
     mnemonic,
+    seedFrom,
     recoveryAutoApply,
   } = {}) {
     requires(
       ["mainnet", "testnet", "regtest"].includes(network),
       "Choose a supported Bitcoin network.",
       "INVALID_NETWORK",
+    );
+    // A host can make the wallet from the phrase of one it holds on another
+    // network. It is told which, and the phrase never leaves it.
+    requires(
+      seedFrom === undefined ||
+        (seedFrom && !this.embedded && mnemonic === undefined &&
+          typeof seedFrom.walletId === "string" && /^[A-Za-z0-9-]{1,64}$/.test(seedFrom.walletId) &&
+          ["mainnet", "testnet", "regtest"].includes(seedFrom.network) && seedFrom.network !== network),
+      "Choose an existing wallet on another network to share its recovery phrase.",
+      "INVALID_PARAMS",
     );
     // An existing recovery phrase restores that wallet's keys; the engine
     // checks the words and their checksum. The phrase is sent once and never
@@ -1791,6 +1806,7 @@ export class WalletClient {
       name: boundedDescription(name) || "My wallet",
       network,
       ...(electrum ? { electrum } : {}),
+      ...(seedFrom ? { seedFrom: { walletId: seedFrom.walletId, network: seedFrom.network } } : {}),
       ...(phrase.length ? { mnemonic: phrase.join(" ") } : {}),
       ...(recoveryAutoApply === true ? { recoveryAutoApply: true } : {}),
       recoveryMode: "peer-storage",
@@ -2178,6 +2194,7 @@ export class WalletClient {
       savedRequests,
       offline,
       fundingsReceived,
+      hostSends,
     ] = await Promise.all([
       this._ledgerFor(walletId),
       record,
@@ -2203,6 +2220,17 @@ export class WalletClient {
       this._savedReceiveRequests.some((request) => fundingReceiptHash(request))
         ? this._directFundingReceived()
         : undefined,
+      // A host is asked for its channel sends here, so that a slow read does
+      // not hold them back. An engine on this device is asked below, once the
+      // others have answered, so a snapshot that fails costs it nothing more.
+      this.embedded
+        ? undefined
+        : this._hostConfig().then((config) => {
+            this._assertEpoch(epoch);
+            return config?.channelSendAvailable === true
+              ? this._get("/channel-send/list").catch(() => [])
+              : [];
+          }),
     ]);
     this._assertEpoch(epoch);
     let fundingReceipts = fundingsReceived;
@@ -2243,8 +2271,8 @@ export class WalletClient {
       peers,
     });
     const policy = await this._primariesPolicy(rec, peers, offline);
-    const config = await this._hostConfig();
-    const channelSends = config?.channelSendAvailable === true
+    const config = this.embedded ? await this._hostConfig() : null;
+    const channelSends = !this.embedded ? hostSends : config?.channelSendAvailable === true
       ? await this._get("/channel-send/list").catch(() => [])
       : [];
     const [assetState, assetHistory, assetSwitch] =
@@ -2734,10 +2762,10 @@ export class WalletClient {
   }
   /**
    * Refuses while the engine's outgoing Lightning payment for this hash is
-   * settled or pending. No record, or a failed one, passes here, and the
-   * engine has the last word when the funding is submitted: only it knows
-   * whether a failed payment still has an HTLC out. A read that fails for
-   * any other reason refuses too: the answer is not known.
+   * settled or pending. No record, or a failed one, passes here and is
+   * returned, and the engine has the last word when the payment is submitted:
+   * only it knows whether a failed payment still has an HTLC out. A read that
+   * fails for any other reason refuses too: the answer is not known.
    */
   async _checkLightningPaymentHash(paymentHash, code = "ALREADY_SUBMITTED") {
     const prior = await this._get(`/payment?paymentHash=${encodeURIComponent(paymentHash)}`).catch((error) => {
@@ -2746,6 +2774,7 @@ export class WalletClient {
     });
     requires(!prior || activityStatus(prior.status) === "failed",
       "This payment was already submitted. Check Activity before sending again.", code);
+    return prior;
   }
   async _prepareSend({ request, amountSats, max = false, feeRate } = {}, holdReview) {
     const epoch = this._epoch;
@@ -2858,9 +2887,11 @@ export class WalletClient {
       // room the router finds none, and the estimate's refusal used to hide
       // the reason. A channel whose primary is away sends nothing, and that is
       // not a low balance, so it is said first.
-      const [liquidity, peers] = await Promise.all([
+      const [liquidity, peers, hostPrior] = await Promise.all([
         this._get("/liquidity"),
         this._get("/peers"),
+        // A host has other clients, and one may have paid this invoice.
+        this.embedded ? undefined : this._checkLightningPaymentHash(paymentHash),
       ]);
       const sendable = integerField(liquidity.maxSendableSats ?? liquidity.sendableSats, "available balance");
       const refuseShortfall = async (needed) => {
@@ -2884,13 +2915,7 @@ export class WalletClient {
       if (max) {
         requirePrimary(rec, peers);
         requires(sendable > 0, "There is no available balance to send.", "INSUFFICIENT_FUNDS");
-        const prior = await this._get(`/payment?paymentHash=${encodeURIComponent(paymentHash)}`)
-          .catch((error) => {
-            if (error?.code === "NOT_FOUND") return null;
-            throw error;
-          });
-        requires(!prior || activityStatus(prior.status) === "failed",
-          "This payment was already submitted. Check Activity before sending again.", "ALREADY_SUBMITTED");
+        const prior = this.embedded ? await this._checkLightningPaymentHash(paymentHash) : hostPrior;
         const priorBudget = payAllRecord(prior?.payAll);
         // Match the daemon's default cap: 1%, with a 50 sat floor. Leave at
         // least one displayed sat for the recipient when the balance is small.
@@ -3206,10 +3231,13 @@ export class WalletClient {
     );
     // Another client may have paid the invoice since the review. Read before
     // the locks, so nothing is awaited between checking them and taking them.
-    // Refused as DUPLICATE_PAYMENT, since ALREADY_SUBMITTED tells the caller
-    // a submission of its own may be out, and this funding never went out.
-    if (held.path === "/direct-funding/send" && held.paymentHash) {
-      await this._checkLightningPaymentHash(held.paymentHash, "DUPLICATE_PAYMENT");
+    // An engine on this device has this client alone, and is asked only before
+    // a funding. That is refused as DUPLICATE_PAYMENT, since ALREADY_SUBMITTED
+    // tells the caller a submission of its own may be out, and this one never
+    // went out.
+    const funding = held.path === "/direct-funding/send";
+    if (held.paymentHash && (funding || !this.embedded)) {
+      await this._checkLightningPaymentHash(held.paymentHash, funding ? "DUPLICATE_PAYMENT" : "ALREADY_SUBMITTED");
       this._assertEpoch(epoch);
     }
     if (held.paymentHash)

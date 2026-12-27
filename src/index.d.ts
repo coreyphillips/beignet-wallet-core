@@ -14,6 +14,8 @@ export interface WalletRecord {
   id: string;
   name: string;
   network: Network;
+  /** The host made this wallet when it was first opened, and its phrase is not backed up yet. Absent where the host does not say. */
+  firstOpenBackupPending?: boolean;
   status: string;
   /** The wallet's engine has the asset module. Absent, it holds bitcoin only. */
   assets?: true;
@@ -617,6 +619,8 @@ export interface CreateWalletInput {
   electrum?: ElectrumServer;
   /** An existing recovery phrase to restore instead of generating a new one. */
   mnemonic?: string;
+  /** Hosts only: a wallet the host holds on another network, whose recovery phrase this one shares. Not with `mnemonic`. */
+  seedFrom?: { walletId: string; network: Network };
   /** Explicit browser import opt-in. The previous wallet must be closed. */
   recoveryAutoApply?: boolean;
 }

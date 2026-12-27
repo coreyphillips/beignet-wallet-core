@@ -1301,6 +1301,44 @@ test("committed wallet creation preserves its backup and bounded nonempty warnin
   }
 });
 
+test("a wallet says whether its first backup is pending, where its host does", async () => {
+  for (const [told, said] of [[true, true], [false, true], [undefined, false], ["yes", false]]) {
+    const { client } = fixture({ "/api/wallets": [{ ...record, firstOpenBackupPending: told }] });
+    const [wallet] = await client.listWallets();
+    assert.equal("firstOpenBackupPending" in wallet, said);
+    assert.equal(wallet.firstOpenBackupPending, said ? told : undefined);
+  }
+});
+
+test("a host makes a wallet from the phrase of one it holds on another network, and is told only which", async () => {
+  const seedFrom = { walletId: "wallet-2", network: "testnet" };
+  const { client, calls } = fixture({ "POST /api/wallets": { record } });
+  await client.createWallet({ seedFrom: { ...seedFrom, mnemonic: "never sent" } });
+  const { body } = calls.find((c) => c.path === "/api/wallets" && c.method === "POST");
+  assert.deepEqual(body.seedFrom, seedFrom);
+  assert.equal("mnemonic" in body, false);
+  await client.createWallet();
+  assert.equal("seedFrom" in calls.at(-1).body, false);
+
+  const refused = { code: "INVALID_PARAMS" };
+  const sent = calls.length;
+  for (const input of [
+    { seedFrom: { ...seedFrom, network: "mainnet" } },
+    { seedFrom: { ...seedFrom, network: "signet" } },
+    { seedFrom: { ...seedFrom, walletId: "../wallet-2" } },
+    { seedFrom: { network: "testnet" } },
+    { seedFrom: null },
+    { seedFrom, mnemonic: new Array(12).fill("fixture-only").join(" ") },
+  ])
+    await assert.rejects(client.createWallet(input), refused, JSON.stringify(input));
+  assert.equal(calls.length, sent);
+  // An engine on this device is not asked: without the other wallet's phrase
+  // it would make one of its own.
+  const local = embeddedFixture({ "POST /api/wallets": { record } });
+  await assert.rejects(local.client.createWallet({ seedFrom }), refused);
+  assert.equal(local.calls.length, 0);
+});
+
 test("selection changes discard fee reviews", async () => {
   const { client } = fixture();
   const review = await client.prepareSend({ request: INVOICE });
@@ -1482,6 +1520,50 @@ test("two prepared reviews cannot submit the same invoice twice", async () => {
   await assert.rejects(client.send(second), { code: "ALREADY_SUBMITTED" });
   assert.equal(calls.filter((c) => c.path === "/invoice/pay-safe").length, 1);
 });
+
+/** A host's client and the engine's record of its invoice's payment, for a fixed amount and for a max. */
+async function payingTwice(check) {
+  for (const [make, input] of [[fixture, { request: INVOICE }], [maxFixture, { request: OPEN_INVOICE, max: true }]]) {
+    const state = { payment: null };
+    const unread = (code, status) => ({ response: result({ ok: false, error: { code, message: code } }, status) });
+    const { client, calls } = make({
+      "/payment": () =>
+        state.payment === null ? unread("NOT_FOUND", 404)
+          : state.payment === "unread" ? unread("STORAGE_ERROR", 500)
+          : { paymentHash: HASH, status: state.payment },
+    });
+    await check({
+      client, input, state,
+      paid: () => calls.filter((c) => ["/invoice/pay-safe", "/invoice/pay-all"].includes(c.path)).length,
+      refuses: async (step) => {
+        for (state.payment of ["PENDING", "COMPLETED", "UNKNOWN"])
+          await assert.rejects(step(), { code: "ALREADY_SUBMITTED" }, state.payment);
+        // What cannot be read is not taken for no payment.
+        state.payment = "unread";
+        await assert.rejects(step(), { code: "STORAGE_ERROR" });
+      },
+    });
+  }
+}
+
+test("a host's review refuses an invoice that is paid or on its way, whichever client paid it", () =>
+  payingTwice(async ({ client, input, state, refuses }) => {
+    await refuses(() => client.prepareSend(input));
+    for (state.payment of [null, "FAILED"]) await client.prepareSend(input);
+  }));
+
+test("a host's send refuses an invoice that was paid after its review, and pays one whose payment failed", () =>
+  payingTwice(async ({ client, input, state, refuses, paid }) => {
+    for (const before of [null, "FAILED"]) {
+      state.payment = before;
+      const review = await client.prepareSend(input);
+      await refuses(() => client.send(review));
+      assert.equal(paid(), 0);
+    }
+    state.payment = "FAILED";
+    assert.equal((await client.send(await client.prepareSend(input))).status, "completed");
+    assert.equal(paid(), 1);
+  }));
 
 test("wallet identifiers cannot escape their route", () => {
   for (const id of ["..", "../other", ".", "wallet?token=abc", ""])
@@ -1745,12 +1827,22 @@ test("late payment completion remains scoped to its original wallet after select
     "/api/wallets/wallet-2/activity": [],
   });
   const send = client.send(await client.prepareSend({ request: INVOICE }));
+  // A host is asked about the invoice first. By then the payment is out.
+  await new Promise(setImmediate);
   client.selectWallet("wallet-2");
   complete({ status: "COMPLETED", paymentHash: HASH, feeSats: 4 });
   assert.equal((await send).status, "completed");
   assert.equal((await client.snapshot()).activity.length, 0);
   client.selectWallet("wallet-1");
   assert.equal((await client.snapshot()).activity[0].status, "completed");
+});
+
+test("a host's send stops when the wallet changes before the payment is out, and never pays from the other one", async () => {
+  const { client, calls } = fixture();
+  const send = client.send(await client.prepareSend({ request: INVOICE }));
+  client.selectWallet("wallet-2");
+  await assert.rejects(send, { code: "WALLET_CHANGED" });
+  assert.equal(calls.some((c) => c.path === "/invoice/pay-safe"), false);
 });
 
 test("unknown daemon fees are marked unavailable and quoted submission fees remain estimates", async () => {
@@ -1848,6 +1940,74 @@ test("embedded mode dispatches directly to engine and never invokes host fetch",
   await client.close();
   assert.equal(closes, 1);
   await assert.rejects(client.snapshot(), { code: "ENGINE_CLOSED" });
+});
+
+test("the settings an app has read serve its snapshots for a minute", async () => {
+  for (const make of [fixture, embeddedFixture]) {
+    const { client, calls, setNow } = make();
+    const reads = () => calls.filter((c) => c.path === "/api/config").length;
+    await client.getConfig();
+    await client.snapshot();
+    assert.equal(reads(), 1);
+    // An app that asks for them gets them as they are now.
+    await client.getConfig();
+    assert.equal(reads(), 2);
+    setNow(NOW + 60000);
+    await client.snapshot();
+    assert.equal(reads(), 3);
+  }
+});
+
+const severalChannels = { "/api/config": { channelSendAvailable: true }, "/channel-send/list": [] };
+
+test("a host is asked for its channel sends beside a snapshot's other reads", async () => {
+  let answer;
+  const { client, calls } = fixture({
+    ...severalChannels,
+    "/channel-send/list": [{ id: "q1", kind: "composite", stage: "LOCKED", address: ADDRESS, amountSats: 450000, feeSats: 900, startedAt: NOW, txid: "ef".repeat(32) }],
+    "/info": () => new Promise((resolve) => { answer = resolve; }),
+  });
+  const snapshot = client.snapshot();
+  await new Promise(setImmediate);
+  assert.equal(calls.filter((c) => c.path === "/channel-send/list").length, 1);
+  answer({ pendingCloseBalanceSats: 0, erroredBalanceSats: 0 });
+  assert.deepEqual((await snapshot).activity.map((row) => row.id), ["channel-send:q1"]);
+  assert.equal(calls.filter((c) => c.path === "/channel-send/list").length, 1);
+});
+
+test("an engine on this device is asked for nothing that only a host is", async () => {
+  // It has this client alone, whose own lock knows what it has sent.
+  const asked = async ({ calls }, step) => {
+    const before = calls.length;
+    const done = await step();
+    return [calls.slice(before).map((c) => c.path), done];
+  };
+  const reads = [
+    "/api/wallets/wallet-1", "/info", "/balance", "/liquidity", "/channels", "/utxos", "/peers", "/payments",
+    "/invoices", "/transactions", "/api/wallets/wallet-1/activity", "/receive/requests", "/receive/offline",
+    "/direct-funding/received",
+  ];
+  const local = embeddedFixture(severalChannels);
+  assert.deepEqual((await asked(local, () => local.client.snapshot()))[0], [...reads, "/api/config", "/channel-send/list"]);
+  // A snapshot that fails ends with the reads that every one starts with.
+  const stopped = embeddedFixture({ ...severalChannels, "/info": new Error("The engine is stopped") });
+  assert.deepEqual((await asked(stopped, () => assert.rejects(stopped.client.snapshot())))[0], reads);
+
+  const [reviewed, review] = await asked(local, () => local.client.prepareSend({ request: INVOICE }));
+  assert.deepEqual(reviewed, ["/api/wallets/wallet-1", "/invoice/decode", "/liquidity", "/peers", "/payment/estimate"]);
+  assert.deepEqual((await asked(local, () => local.client.send(review)))[0], ["/invoice/pay-safe"]);
+
+  const max = maxFixture(severalChannels, {}, embeddedFixture);
+  const [emptied, all] = await asked(max, () => max.client.prepareSend({ request: OPEN_INVOICE, max: true }));
+  assert.deepEqual(emptied, [
+    "/api/wallets/wallet-1", "/invoice/decode", "/liquidity", "/peers", "/payment", "/invoice/pay-all/quote", "/channels",
+  ]);
+  assert.deepEqual((await asked(max, () => max.client.send(all)))[0], ["/invoice/pay-all"]);
+  // With no primary there is no max, and nothing is asked of its payment.
+  const away = maxFixture({ "/peers": [] }, {}, embeddedFixture);
+  const [refused] = await asked(away, () =>
+    assert.rejects(away.client.prepareSend({ request: OPEN_INVOICE, max: true }), { code: "PRIMARY_DOWN" }));
+  assert.deepEqual(refused, ["/api/wallets/wallet-1", "/invoice/decode", "/liquidity", "/peers"]);
 });
 
 test("embedded engine error preserves uncertain payment semantics and never falls back to host", async () => {
@@ -5489,9 +5649,9 @@ test("primary update persists and clears same-key Iroh fallback before sending c
 });
 
 const OPEN_INVOICE = bech32Encode("lnbc", new Array(111).fill(0));
-function maxFixture(overrides = {}, options = {}) {
+function maxFixture(overrides = {}, options = {}, make = fixture) {
   let budget = "190000001";
-  const state = fixture({
+  const state = make({
     "/liquidity": () => ({ sendableSats: 195000, maxSendableSats: Number(BigInt(budget) / 1000n) }),
     "/channels": () => [{ ...channel, localBalanceSats: Number(BigInt(budget) / 1000n), localReserveWaived: true, isOpener: false }],
     "/invoice/decode": { paymentHash: HASH, amountSats: null, timestamp: NOW / 1000 - 60, expiry: 3600 },
