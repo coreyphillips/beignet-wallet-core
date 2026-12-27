@@ -140,6 +140,13 @@ both("units are for a wallet that holds them", async (options) => {
   assert.deepEqual(without.calls.map(({ path }) => path), [RECORD, RECORD]);
 });
 
+both("an invoice of the wallet's own is refused for what it is", async (options) => {
+  const { client, module } = payingWallet(options);
+  const { bolt11 } = await client.receive(await client.quoteReceive({ amountUnits: "1250" }));
+  await assert.rejects(client.prepareSend({ request: bolt11 }), { code: "OWN_INVOICE", message: /made in this wallet/ });
+  assert.deepEqual(module.paid, []);
+});
+
 both("a review ends with its price", async (options) => {
   const { client, module, routes, clock } = payingWallet(options);
   // The module's price ends with the invoice too.
@@ -443,7 +450,7 @@ both("a refusal is thrown in plain words, and says that nothing was paid", async
     ["INVALID_PARAMS", 400], ["NOT_FOUND", 404], ["QUOTE_EXPIRED", 410], ["QUOTE_CHANGED", 409], ["PEER_UNREACHABLE", 502],
     ["PEER_GAVE_NO_PRICE", 502], ["INSUFFICIENT_OUTBOUND", 409], ["CHANNEL_BITCOIN_SHORT", 409], ["CHANNEL_SETTLING", 409],
     ["CHANNEL_PAYMENTS_FULL", 409], ["SPENDING_LIMIT", 409], ["PAYMENT_NOT_ADMITTED", 409], ["OUTCOMES_UNDELIVERED", 409],
-    ["PAYMENT_NOT_SENT", 502], ["SWITCH_IN_PROGRESS", 409], ["SERVICE_DRAINING", 409], ["SOMETHING_NEW", 409],
+    ["PAYMENT_NOT_SENT", 502], ["NO_ROUTE", 409], ["OWN_INVOICE", 409], ["SWITCH_IN_PROGRESS", 409], ["SERVICE_DRAINING", 409], ["SOMETHING_NEW", 409],
   ]) {
     const wallet = await reviewed(options);
     const { client, module, review, invoice, routes } = wallet;

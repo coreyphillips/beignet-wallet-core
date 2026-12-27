@@ -10,6 +10,7 @@ const GENERAL = assetMessage("SOMETHING_NEW");
 const CODES = [
   "INVALID_PARAMS", "SERVICE_DRAINING", "QUOTE_EXPIRED", "QUOTE_CHANGED", "RATE_TOO_COARSE", "BAD_INVOICE", "INVOICE_EXPIRED", "AMOUNT_REQUIRED",
   "ALREADY_PAID", "SPENDING_LIMIT", "PAYMENT_NOT_ADMITTED", "PAYMENT_UNSUPPORTED", "OUTCOMES_UNDELIVERED", "PAYMENT_NOT_SENT", "ASSETS_STARTING",
+  "NO_ROUTE", "OWN_INVOICE",
   "NO_PRIMARY", "PEER_UNREACHABLE", "PEER_GAVE_NO_PRICE", "INSUFFICIENT_INBOUND", "PEER_CHANNEL_BITCOIN_SHORT", "INSUFFICIENT_OUTBOUND",
   "CHANNEL_BITCOIN_SHORT", "CHANNEL_SETTLING", "CHANNEL_PAYMENTS_FULL", "NO_CHANNEL", "SWITCH_IN_PROGRESS", "CHANNEL_HELD", "CHANNEL_CLOSING",
   "CHANNEL_FAILED", "SEVERAL_CHANNELS", "RECORDS_UNREADABLE",
@@ -27,6 +28,11 @@ test("each code of paying and being paid has a plain sentence of its own", () =>
   assert.equal(new Set(CODES.map(assetMessage)).size, CODES.length);
   // These say nothing a person could act on.
   for (const code of ["NOT_FOUND", "WALLET_ERROR"]) assert.equal(assetMessage(code), GENERAL);
+});
+
+test("a person is not told to try again where that may never help", () => {
+  // A wallet whose asset module has no code for the first two says the third for all of them.
+  for (const code of ["NO_ROUTE", "OWN_INVOICE", "PAYMENT_NOT_SENT"]) assert.doesNotMatch(assetMessage(code), /try again/i);
 });
 
 both("a refusal says more where the wallet does", async (options) => {
