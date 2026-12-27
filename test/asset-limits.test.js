@@ -223,6 +223,25 @@ both("coins on chain are not promised to its channel", async (options) => {
   });
 });
 
+const onChain = (sats) => `${sats} sats are on chain, not in your channel. You cannot pay with them.`;
+both("coins on chain are said to be there, and not to be on their way", async (options) => {
+  for (const [sats, height, shown] of [[24000, 800000, "24,000"], [80000, 800000, "80,000"], [80000, 0, "80,000"]]) {
+    for (const unit of [null, "bitcoin"]) {
+      const { client, module, routes } = payingWallet(options);
+      module.unit = unit ?? module.unit;
+      Object.assign(routes, { "/balance": { onchain: sats, lightning: 0, assetChannelSats: 0 }, "/utxos": [{ height, valueSats: sats }] });
+      assert.deepEqual((await client.snapshot()).notes, [onChain(shown)]);
+    }
+  }
+});
+
+test("the preview says the same of them", async () => {
+  for (const unit of [DEMO_ASSETS[0].assetId, null]) {
+    const { balance, notes } = await new DemoWalletClient({ unit }).snapshot();
+    assert.deepEqual(notes, balance.pendingSats ? [onChain("50,000")] : []);
+  }
+});
+
 // Emptying the wallet.
 
 const SWITCH_FIRST = { name: "WalletError", code: "DRAIN_UNAVAILABLE", message: "Switch this wallet to bitcoin first." };
