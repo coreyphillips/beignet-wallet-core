@@ -2851,10 +2851,15 @@ export class WalletClient {
         { bolt11: target.invoice },
         true,
       );
+      // The engine leaves a part of a sat out of the amount it reads, and pays
+      // it. The invoice's text says that there is one: this amount rounds up.
+      const readAmount = target.amountMsat
+        ? integerField(decoded.amountSats, "invoice amount") + 1
+        : decoded.amountSats;
       const decodedAmount =
-        decoded.amountSats == null || decoded.amountSats === 0
+        readAmount == null || readAmount === 0
           ? null
-          : positiveSats(decoded.amountSats);
+          : positiveSats(readAmount);
       if (decodedAmount != null && amount != null && decodedAmount !== amount)
         throw new WalletError(
           "The invoice amount and request disagree.",
@@ -3778,7 +3783,7 @@ export class WalletClient {
       "INVALID_RESPONSE",
     );
     requires(
-      parsed.amountSats == null || parsed.amountSats === amount,
+      parsed.amountSats == null || (parsed.amountSats === amount && !parsed.amountMsat),
       "The invoice amount differs from your request. Do not share it.",
       "AMOUNT_CONFLICT",
     );

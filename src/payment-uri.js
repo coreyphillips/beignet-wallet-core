@@ -540,13 +540,18 @@ function parseLightning(token, warnings, opts) {
 			`This invoice is for ${NETWORK_LABEL[hrp.network] || hrp.network}, and this wallet is on ${wanted}. It cannot be paid from here.`
 		);
 	}
-	if (hrp.amountMsat != null && hrp.amountMsat % 1000n !== 0n) return refuse('FRACTIONAL_SAT_INVOICE', 'This wallet displays whole sats. Ask for an invoice with a whole-satoshi amount.');
-	if (hrp.amountMsat != null && hrp.amountMsat / 1000n > MAX_MONEY_SATS) return refuse('AMOUNT_OVER_MAX_MONEY');
+	// An invoice may ask for a part of a sat, and is paid exactly that. Its whole
+	// sats round up, as the daemon rounds what it lists as sent, so nobody reads
+	// a smaller amount than they pay.
+	const { amountMsat } = hrp;
+	const amountSats = amountMsat == null ? null : (amountMsat + 999n) / 1000n;
+	if (amountSats != null && amountSats > MAX_MONEY_SATS) return refuse('AMOUNT_OVER_MAX_MONEY');
 	return {
 		kind: 'bolt11',
 		invoice,
 		network: hrp.network,
-		amountSats: hrp.amountMsat == null ? null : Number(hrp.amountMsat / 1000n),
+		amountSats: amountSats == null ? null : Number(amountSats),
+		...(amountMsat != null && amountMsat % 1000n !== 0n ? { amountMsat: amountMsat.toString() } : {}),
 		warnings
 	};
 }
@@ -751,6 +756,13 @@ function parseBip21(text, warnings, opts) {
 		// The address is unpayable, but an invoice that came with it may not be.
 		if (lightning) return { ...lightning, warnings: warnings.concat(lightning.warnings || []) };
 		return onchain;
+	}
+
+	// A link asks for whole sats, and its address is paid those. An invoice beside
+	// it that asks for a part of a sat is left out, with a warning.
+	if (lightning?.amountMsat) {
+		lightning = null;
+		warn(warnings, 'LN_PAYLOAD_UNPARSEABLE');
 	}
 
 	// Two amounts that disagree is not something to resolve by preference. One of
