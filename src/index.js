@@ -30,7 +30,6 @@ import {
   fillConversion,
   idOrNull,
   invoiceMessage,
-  isLater,
   isUnderWay,
   keepAsset,
   keepSwitch,
@@ -696,6 +695,12 @@ function directFundingStatus(request, receipts, channels) {
     txids: [],
   };
 }
+/** How an invoice of the engine's stands. One that waits is over when its time is. */
+function invoiceStatus({ status, createdAt, expiry }, now) {
+  const stated = activityStatus(status);
+  const expiresAt = expiry != null ? asTime(createdAt) + Number(expiry) * 1000 : 0;
+  return stated === "pending" && expiresAt && expiresAt <= now ? "expired" : stated;
+}
 export function mergeActivity(
   {
     payments = [],
@@ -768,11 +773,7 @@ export function mergeActivity(
     if (!i.paymentHash) continue;
     const id = `payment:${i.paymentHash}`;
     const receiveRequest = legacyReceiveRequest(i);
-    let status = activityStatus(i.status);
-    const expiresAt =
-      i.expiry != null ? asTime(i.createdAt) + Number(i.expiry) * 1000 : 0;
-    if (status === "pending" && expiresAt && expiresAt <= now)
-      status = "expired";
+    const status = invoiceStatus(i, now);
     if (rows.has(id)) {
       const existing = rows.get(id);
       if (existing.kind === "received") {
@@ -1479,13 +1480,13 @@ const requireInvoice = (parsed) => {
 /** Whether a payment in units can still end, or end another way. */
 const isOpen = (phase) => ["pending", "uncertain"].includes(paymentStatus(phase));
 const unitsKnown = (row) => !!row?.asset?.unit?.assetId && row.asset.units !== null;
-/** The module's newest row of each payment, by its hash. */
+/** Whether the engine knows more of a payment than the row that the module named last. */
+const isBehind = (phase, engine) =>
+  isOpen(phase) ? engine !== "pending" : phase === "failed" ? engine !== "failed" : phase === "expired" && engine === "completed";
+/** The module's newest row of each payment, by its hash. It names what began last first, whatever the clock said. */
 const newestRows = (rows) => {
   const newest = new Map();
-  for (const row of rows) {
-    const before = newest.get(row?.paymentHash);
-    if (row?.paymentHash && (!before || isLater(row, before))) newest.set(row.paymentHash, row);
-  }
+  for (const row of rows) if (row?.paymentHash && !newest.has(row.paymentHash)) newest.set(row.paymentHash, row);
   return newest;
 };
 /** Refuses while the engine's record of a payment says that it is out or has arrived. */
@@ -1584,9 +1585,10 @@ export class WalletClient {
     // The payments in units started here, by wallet and payment hash: the
     // review, and how the payment last stood.
     this._assetSends = new Map();
-    // By wallet, the rows the asset module has named, by their ID, and the
-    // payment hashes it has none for.
+    // By wallet, the asset module's newest row of each payment hash, and the
+    // hashes it has none for. Its reads are counted, since they can overlap.
     this._assetRows = new Map();
+    this._assetReads = 0;
     this._paymentLocks = new Set();
     // Direct-funding envelopes a recipient refused before anything was spent.
     // The next review of the same request pays the address instead.
@@ -2193,9 +2195,10 @@ export class WalletClient {
    */
   _askAssets(record, engine) {
     const { walletId } = this.connection;
-    const ask = (read) =>
+    const read = ++this._assetReads;
+    const ask = (call) =>
       record
-        .then((rec) => (rec.assets === true ? read() : null))
+        .then((rec) => (rec.assets === true ? call() : null))
         .then((value) => ({ value }), (error) => ({ error }));
     const state = ask(() => this._asset("/state", { walletId }));
     const underWay = async () => {
@@ -2205,21 +2208,25 @@ export class WalletClient {
       const id = stated?.id ?? (last && isUnderWay(last) ? last.id : null);
       return id && this._findSwitch(walletId, id);
     };
-    const history = ask(async () => this._rememberRows(walletId, await this._asset("/history", { walletId })));
-    const older = async () => this._readOn(walletId, (await history).value, await engine);
-    const sends = () => Promise.all(this._sentFrom(walletId).filter(({ phase }) => isOpen(phase)).map((sent) => this._findPayment(sent)));
+    const history = ask(async () => this._rememberRows(walletId, read, await this._asset("/history", { walletId })));
+    const older = async () => this._readOn(walletId, read, (await history).value, await engine);
+    const sends = () => Promise.all(this._sentFrom(walletId).filter(({ phase }) => isOpen(phase)).map((sent) => {
+      sent.old = true;
+      return this._findPayment(sent);
+    }));
     return [state, history, ask(underWay), ask(older), ask(sends)];
   }
   _rowsKnown(walletId) {
     if (!this._assetRows.has(walletId))
-      this._assetRows.set(walletId, { rows: new Map(), missing: new Set(), absent: new Set(), search: null });
+      this._assetRows.set(walletId, { rows: new Map(), missing: new Map(), absent: new Set(), search: null });
     return this._assetRows.get(walletId);
   }
   /** Keeps what the module's history says of payments, for the reads that leave them out. */
-  _rememberRows(walletId, history) {
+  /** Of several tries of a payment the last read that names one tells, and there the first page. */
+  _rememberRows(walletId, read, history) {
     const { rows } = this._rowsKnown(walletId);
-    for (const row of listOf(history, "rows"))
-      if (row?.id && row.paymentHash && !(rows.get(row.id)?.updatedAt > row.updatedAt)) rows.set(row.id, row);
+    for (const [paymentHash, row] of newestRows(listOf(history, "rows")))
+      if (!(rows.get(paymentHash)?.read >= read)) rows.set(paymentHash, { ...row, read });
     return history;
   }
   /**
@@ -2228,38 +2235,46 @@ export class WalletClient {
    * page has the newest rows alone. What was read stays known when a later page
    * fails, and what no page names is not searched for again.
    */
-  async _readOn(walletId, first, { payments, invoices, ledger, savedRequests }) {
+  async _readOn(walletId, read, first, { payments, invoices, ledger, savedRequests }) {
     if (!first) return;
     const known = this._rowsKnown(walletId);
     const rows = listOf(first, "rows");
     const fresh = newestRows(rows);
-    const named = newestRows(known.rows.values());
-    const missing = (known.missing = new Set());
+    const named = known.rows;
+    const missing = (known.missing = new Map());
     // The engine marks an invoice only once units have paid it. A request that is saved is in bitcoin.
     const saved = new Set(listOf(savedRequests, "requests").map((request) => request?.paymentHash));
     const mayBeInUnits = ({ paymentHash, status, createdAt }) => typeof first.next === "string" && !saved.has(paymentHash) &&
       activityStatus(status) !== "completed" && asTime(createdAt) <= rows[rows.length - 1]?.at;
-    const listed = [...payments, ...invoices].filter(({ auxiliary }) => auxiliary === true);
-    for (const { paymentHash, status } of [...listed, ...invoices.filter(mayBeInUnits)]) {
+    const listed = [
+      // No payment in bitcoin begins before the tries in units have failed.
+      ...payments.filter(({ auxiliary, paymentHash }) => auxiliary === true || named.has(paymentHash))
+        .map(({ auxiliary, paymentHash, status }) => [paymentHash, auxiliary === true ? activityStatus(status) : "failed"]),
+      ...invoices.filter((invoice) => invoice.auxiliary === true || named.has(invoice.paymentHash) || mayBeInUnits(invoice))
+        .map((invoice) => [invoice.paymentHash, invoiceStatus(invoice, this._now())]),
+    ];
+    // One that began after a refresh had asked for the first page was on none of its pages.
+    for (const paymentHash of fresh.keys()) known.absent.delete(paymentHash);
+    for (const [paymentHash, engine] of listed) {
       if (fresh.has(paymentHash) || known.absent.has(paymentHash)) continue;
       if (unitsKnown(ledger.get(`payment:${paymentHash}`))) continue;
-      const row = named.get(paymentHash);
-      // One that was open when it was named last may have ended since.
-      if (!row || (paymentStatus(row.phase) === "pending" && activityStatus(status) !== "pending")) missing.add(paymentHash);
+      if (!named.has(paymentHash) || isBehind(named.get(paymentHash).phase, engine)) missing.set(paymentHash, engine);
     }
     if (!missing.size) return;
-    known.search ??= this._searchRows(walletId, known, first.next, missing).finally(() => { known.search = null; });
+    known.search ??= this._searchRows(walletId, read, first.next, missing).finally(() => { known.search = null; });
     await known.search;
   }
-  async _searchRows(walletId, known, next, missing) {
-    const read = new Set();
-    while (missing.size && typeof next === "string" && !read.has(next) && read.size < HISTORY_PAGES) {
-      read.add(next);
-      const page = this._rememberRows(walletId, await this._asset(`/history?before=${encodeURIComponent(next)}&limit=100`, { walletId }));
-      for (const row of listOf(page, "rows")) missing.delete(row?.paymentHash);
+  async _searchRows(walletId, read, next, missing) {
+    const asked = new Set();
+    while (missing.size && typeof next === "string" && !asked.has(next) && asked.size < HISTORY_PAGES) {
+      asked.add(next);
+      const page = this._rememberRows(walletId, read, await this._asset(`/history?before=${encodeURIComponent(next)}&limit=100`, { walletId }));
+      // A try that failed is not the payment that is out or has arrived.
+      for (const row of listOf(page, "rows"))
+        if (row?.phase !== "failed" || missing.get(row.paymentHash) === "failed") missing.delete(row?.paymentHash);
       next = page?.next;
     }
-    for (const paymentHash of missing) known.absent.add(paymentHash);
+    for (const paymentHash of missing.keys()) this._rowsKnown(walletId).absent.add(paymentHash);
   }
   /**
    * The module's history as a snapshot shows it, read from `asked` on. Where it
@@ -2269,21 +2284,22 @@ export class WalletClient {
   _assetHistory(walletId, history, asked, listed) {
     const rows = listOf(history, "rows");
     const newest = newestRows(rows);
-    const shown = new Map();
+    const { rows: known } = this._rowsKnown(walletId);
+    const shown = new Map(newest);
+    for (const { paymentHash } of listed)
+      if (!newest.has(paymentHash) && known.has(paymentHash)) shown.set(paymentHash, { ...known.get(paymentHash), old: true });
     for (const sent of this._sentFrom(walletId)) {
       const { id, paymentHash } = sent.review;
-      const last = newest.get(paymentHash);
       const own = rows.find((row) => row?.quoteId === id);
-      const said = readPayment(own ?? last, paymentHash);
+      const said = readPayment(own ?? newest.get(paymentHash), paymentHash);
       if (said) this._hearPayment(sent, said, asked);
       // Of an invoice that was tried again, a failed try is not the last word.
-      if (sent.phase && !(sent.phase === "failed" && last && last !== own))
-        shown.set(paymentHash, own ? { ...own, ...sent.cost, phase: sent.phase } : sentRow(sent));
+      const last = shown.get(paymentHash);
+      const { phase, cost } = sent;
+      if (phase && !(phase === "failed" && last && last.quoteId !== id))
+        shown.set(paymentHash, { ...(own ?? sentRow(sent)), ...cost, phase, old: !own && (sent.old || phase === "failed") });
     }
-    const before = newestRows(this._rowsKnown(walletId).rows.values());
-    for (const { paymentHash } of listed)
-      if (!shown.has(paymentHash) && !newest.has(paymentHash) && before.has(paymentHash)) shown.set(paymentHash, before.get(paymentHash));
-    return [...shown.values(), ...rows.filter((row) => !shown.has(row?.paymentHash))];
+    return [...shown.values(), ...rows.filter((row) => !row?.paymentHash)];
   }
   /** What the module says of one switch. An answer about another one is none. */
   async _askSwitch(walletId, id, path = `/switch/status?id=${id}`, options = {}) {
@@ -3565,10 +3581,11 @@ export class WalletClient {
   }
   /**
    * Remembers a payment that is sent from here. `phase` is null until something
-   * is known of it, and `told` says that the module has named this very quote.
+   * is known of it, `told` says that the module has named this very quote, and
+   * `old` that the last refresh was not told of one that is open.
    */
   _trackPayment(walletId, review) {
-    const sent = { walletId, review: clone(review), at: this._now(), phase: null, told: false, cost: costOf(review), call: null };
+    const sent = { walletId, review: clone(review), at: this._now(), phase: null, told: false, old: true, cost: costOf(review), call: null };
     this._assetSends.set(`${walletId}:${review.paymentHash}`, sent);
     return sent;
   }
@@ -3607,7 +3624,7 @@ export class WalletClient {
    * knows none, or when it cannot be asked: then nothing changes.
    */
   async _findPayment(sent) {
-    const { walletId, review: { paymentHash } } = sent;
+    const { told, walletId, review: { id, paymentHash } } = sent;
     const asked = this._now();
     let said = null;
     try {
@@ -3617,6 +3634,8 @@ export class WalletClient {
       if (!unknownToModule(error)) return null;
     }
     this._hearPayment(sent, said, asked);
+    // No other try begins before the ones before it have failed.
+    if (told && said && said.quoteId !== id && isOpen(sent.phase)) sent.phase = "failed";
     return said;
   }
   /**
@@ -3631,11 +3650,11 @@ export class WalletClient {
     if (own || said?.phase === "paid" || (!sent.told && said && said.phase !== "failed")) {
       const { phase, cost } = said;
       if (own) sent.told = true;
-      sent.phase = phase;
+      Object.assign(sent, { phase, old: false });
       if (cost) sent.cost = { ...cost, unit: fillAsset(cost.unit, sent.review.unit) };
     } else if (!sent.told) {
       if (asked >= sent.review.expiresAt + START_MARGIN_MS) sent.phase = "failed";
-      else if (sent.phase) sent.phase = "uncertain";
+      else if (sent.phase) Object.assign(sent, { phase: "uncertain", cost: costOf(sent.review) });
     }
   }
   /**
@@ -4023,8 +4042,8 @@ export class WalletClient {
     requires(Number.isFinite(expiresAt) && expiresAt > this._now(),
       "The created request has expired. Create a new receive request.", "INVOICE_EXPIRED");
     // Until the module's history lists it, this says which unit it is in.
-    this._rowsKnown(walletId).rows.set(id, {
-      id, kind: "receive", phase: "waiting", at: createdAt, unit, units, feeUnits: openingFeeUnits, sats: amountSats, paymentHash, description,
+    this._rowsKnown(walletId).rows.set(paymentHash, {
+      id, kind: "receive", phase: "waiting", at: createdAt, unit, units, feeUnits: openingFeeUnits, sats: amountSats, paymentHash, description, read: 0,
     });
     return {
       id,

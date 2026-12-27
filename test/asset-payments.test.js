@@ -403,14 +403,15 @@ both("a payment is uncertain until the wallet tells, and is found by the next re
     routes["/x/assets/history"] = lost();
     module.faults.look = ["unanswered"];
     const row = await only(client);
-    // The engine's own list can tell before the module does.
+    // The engine's own list can tell before the module does, though not that it was this try.
     assert.deepEqual([row.status, row.description, row.asset.units, row.amountSats],
-      [fault === "late" ? "uncertain" : "completed", "Coffee", "6000", 10000]);
+      [...(fault === "late" ? ["uncertain", "Coffee", "6000"] : ["completed", "Coffee", null]), 10000]);
     // While it is open the invoice is not paid another way.
     await assert.rejects(client.prepareSend({ request: invoice.bolt11 }), SUBMITTED);
     routes["/x/assets/history"] = history;
     module.arrive();
-    assert.equal((await only(client)).status, "completed");
+    const { status, asset } = await only(client);
+    assert.deepEqual([status, asset.units], ["completed", "6000"]);
     assert.equal(module.paid.length, 1);
     assert.equal(posts(wallet, SEND).length, 1);
   }
@@ -684,17 +685,39 @@ both("an invoice that another device has paid since a try here failed shows what
   }
 });
 
-both("a payment counts more than a try that failed before it, whatever the clock said", async (options) => {
+both("a payment that may still begin takes what its review says, once that of another device has failed", async (options) => {
   const { client, module, clock, invoice, review } = await reviewed(options);
-  module.ends = "failed";
-  await client.send(review);
-  clock.now -= 10 * MINUTE;
-  Object.assign(module, { ends: "paid", price: { units: 2n, sats: 5n } });
-  const { asset } = await client.send(await client.prepareSend({ request: invoice.bolt11 }));
-  assert.equal(asset.units, "4000");
-  for (const app of [client, payingWallet({ ...options, module }).client]) {
-    const row = await only(app);
-    assert.deepEqual([row.status, row.asset], ["completed", asset]);
+  module.faults.start = ["late"];
+  assert.equal((await client.send(review)).status, "uncertain");
+  Object.assign(module, { ends: "sending", price: { units: 2n, sats: 5n } });
+  const other = payingWallet({ ...options, module }).client;
+  const { asset } = await other.send(await other.prepareSend({ request: invoice.bolt11 }));
+  const shown = async () => {
+    const row = await only(client);
+    return [row.status, row.asset.units];
+  };
+  assert.deepEqual(await shown(), ["pending", asset.units]);
+  module.settle(module.rows[0], "failed");
+  assert.deepEqual(await shown(), ["uncertain", review.units]);
+  assert.equal((await client.send(review)).asset.units, review.units);
+  clock.now = review.expiresAt + MINUTE;
+  assert.deepEqual(await shown(), ["failed", asset.units]);
+});
+
+both("a payment that is out or paid counts more than a try that failed before it, whatever the clock said", async (options) => {
+  for (const [ends, status] of [["paid", "completed"], ["sending", "pending"], ["uncertain", "uncertain"]]) {
+    const { client, module, clock, invoice, review } = await reviewed(options);
+    module.ends = "failed";
+    await client.send(review);
+    clock.now -= 10 * MINUTE;
+    Object.assign(module, { ends, price: { units: 2n, sats: 5n } });
+    const other = payingWallet({ ...options, module }).client;
+    const { asset } = await other.send(await other.prepareSend({ request: invoice.bolt11 }));
+    assert.equal(asset.units, "4000");
+    for (const app of [client, other, payingWallet({ ...options, module }).client]) {
+      const row = await only(app);
+      assert.deepEqual([row.status, row.asset], [status, asset]);
+    }
   }
 });
 

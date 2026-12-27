@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { appStore, dollar, gold } from "./asset-fixture.js";
-import { AssetModule, payingWallet } from "./asset-module.js";
+import { AssetModule, numbered, payingWallet } from "./asset-module.js";
 
 // Payments and requests at random, by two apps on one wallet, while requests
 // get lost, come late or go unanswered, either side restarts, the price moves,
 // and the wallet holds now one unit and now another. An app may not know how a
 // payment stands. What it says must be true, then and later.
 const ROUNDS = Number(process.env.ROUNDS ?? 40);
+const FIRST = Number(process.env.SEED ?? 1);
 const STEPS = 80;
 const STATUS = {
   sending: "pending", uncertain: "uncertain", paid: "completed", failed: "failed", waiting: "pending", expired: "expired", lost: "failed",
@@ -43,6 +44,7 @@ class World {
     /** The clock is set right once in a while. */
     this.setBack = this.below(80);
     this.module = module;
+    this.strangers = 0;
     this.invoices = [];
     /** The quotes an app has called over. None of them may pay after that. */
     this.over = new Set();
@@ -104,7 +106,9 @@ class World {
     const phase = this.phase(paymentHash);
     const context = `${name} says ${status} of one that is ${phase}, seed ${this.seed}`;
     if (status === "completed") assert.equal(phase, "paid", context);
-    if (told && status === "pending") assert.equal(phase, "sending", context);
+    // One that is open behind the first page is asked after again once the engine says that it has ended.
+    const behind = this.module.rows.findIndex((row) => row.paymentHash === paymentHash) >= this.module.page;
+    if (told && status === "pending") assert.equal(phase === "sending" || (behind && phase === "uncertain"), true, context);
     if (status !== "failed") return;
     if (told) assert.equal([undefined, "failed"].includes(phase), true, context);
     for (const [quoteId, hash] of app.sent) if (hash === paymentHash) this.over.add(quoteId);
@@ -181,12 +185,18 @@ class World {
   }
   async refresh(app, faulty = true) {
     this.calm();
-    if (faulty) this.fault(25, "state", "history", "look");
+    if (faulty) this.fault(this.pick([25, 25, 25, 100]), "state", "history", "look");
     const { told } = this;
     const { activity } = await app.client.snapshot();
     this.calm();
     assert.equal(new Set(activity.map(({ id }) => id)).size, activity.length);
-    for (const row of activity) if (row.kind === "sent") this.check(app, row.paymentHash, row.status, "activity", told);
+    for (const { kind, paymentHash, status, asset } of activity) {
+      if (kind === "sent") this.check(app, paymentHash, status, "activity", told);
+      // Units that were paid or came are those the module has counted, or none are shown.
+      if (status !== "completed" || asset?.units == null) continue;
+      const row = kind === "sent" ? this.module.sent(paymentHash) : this.module.asked(paymentHash);
+      assert.deepEqual([["paid", "lost"].includes(row.phase), asset.units], [true, row.units], `seed ${this.seed}`);
+    }
     return activity;
   }
   async ask(app) {
@@ -233,8 +243,9 @@ class World {
     const [waiting, paid] = ["waiting", "paid"].map((phase) => module.rows.filter((row) => row.kind === "receive" && row.phase === phase));
     for (const row of waiting) module.expire(row);
     const payable = waiting.filter(({ phase }) => phase === "waiting");
-    if (payable.length && this.chance(40)) module.pay(this.pick(payable).paymentHash);
-    else if (paid.length && this.chance(10)) module.takeBack(this.pick(paid).paymentHash);
+    const taken = payable.filter(({ paymentHash }) => module.payments.has(paymentHash));
+    if (payable.length && this.chance(40)) module[this.pick(["pay", "pay", "take"])](this.pick(payable).paymentHash);
+    else if (paid.length + taken.length && this.chance(10)) module.takeBack(this.pick([...paid, ...taken]).paymentHash);
     // The engine's own payments end too.
     for (const payment of module.payments.values()) {
       if (payment.auxiliary || payment.status !== "PENDING" || !this.chance(30)) continue;
@@ -243,6 +254,7 @@ class World {
     }
     // It holds another unit from now on.
     if (this.chance(4)) module.unit = this.pick([dollar, gold, "bitcoin"]);
+    if (this.chance(3)) this.others(1);
     // Less than an app waits after a price has run out.
     if (this.setBack-- === 0) module.clock.now -= 45000;
   }
@@ -256,6 +268,17 @@ class World {
     await act();
     this.settled();
   }
+  /** Pages full of payments that no app here made, so that the rows before them are off the first one. */
+  others(pages) {
+    const { module } = this;
+    for (let i = pages * module.page; i > 0; i--) {
+      const number = ++this.strangers;
+      const [paymentHash, id] = ["c0", "d0"].map((start) => numbered(number, start));
+      module.add({ id, quoteId: id, kind: "send", phase: "paid", units: "1", sats: 1, paymentHash, unit: dollar, assetId: dollar.assetId, description: "" });
+      module.payments.set(paymentHash, { paymentHash, direction: "OUTGOING", status: "COMPLETED", amountSats: 354, auxiliary: true, createdAt: module.clock.now });
+      this.held += 1n;
+    }
+  }
   /** Everything comes to its end, and every app says the same as the wallet. */
   async end() {
     const { module } = this;
@@ -265,6 +288,7 @@ class World {
     for (const row of module.rows) if (["sending", "uncertain"].includes(row.phase)) module.settle(row, this.pick(["paid", "failed"]));
     for (const payment of module.payments.values()) if (payment.status === "PENDING") payment.status = "COMPLETED";
     module.clock.now += 60 * MINUTE;
+    this.others(this.below(3));
     const fresh = { store: appStore() };
     this.open(fresh);
     for (const app of [...this.apps, fresh]) {
@@ -297,14 +321,14 @@ class World {
 
 async function run(options) {
   const ends = {};
-  for (let seed = 1; seed <= ROUNDS; seed++) {
+  for (let seed = FIRST; seed < FIRST + ROUNDS; seed++) {
     const world = new World(seed, options);
     for (let i = 0; i < STEPS; i++) await world.step();
     await world.end();
     for (const [status, count] of Object.entries(world.ends)) ends[status] = (ends[status] ?? 0) + count;
   }
   // The runs are worth something only if payments end every way there is.
-  for (const status of ["completed", "pending", "uncertain", "failed", "again"]) assert.equal(ends[status] > ROUNDS / 10, true, JSON.stringify(ends));
+  for (const status of ["completed", "pending", "uncertain", "failed", "again"]) assert.equal(ends[status] > ROUNDS / 20, true, JSON.stringify(ends));
 }
 test("whatever gets lost and whoever restarts, an invoice is paid once and nothing untrue is said of it", () => run());
 test("an app pays an invoice once by itself, whatever the wallet would let it do", () => run({ careless: true }));

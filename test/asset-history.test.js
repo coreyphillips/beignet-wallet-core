@@ -201,6 +201,67 @@ both("a payment that has ended behind the first page shows what it took in the e
   assert.equal(pages(wallet).length, 2);
 });
 
+both("a payment that the history knows as a failed try alone shows no units, and is searched for once", async (options) => {
+  const wallet = payingWallet(options);
+  const { client, module } = wallet;
+  const { bolt11, paymentHash } = module.invoice();
+  module.ends = "failed";
+  await client.send(await client.prepareSend({ request: bolt11 }));
+  const shown = async () => {
+    const { status, asset } = (await client.snapshot()).activity.find((row) => row.paymentHash === paymentHash);
+    return [status, asset];
+  };
+  // It was made past the module.
+  module.payments.get(paymentHash).status = "COMPLETED";
+  assert.deepEqual(await shown(), ["completed", NOT_KNOWN]);
+  withPayments(250, module);
+  pages(wallet);
+  for (const read of [3, 1]) {
+    assert.deepEqual(await shown(), ["completed", NOT_KNOWN]);
+    assert.equal(pages(wallet).length, read);
+  }
+});
+
+both("a payment that has ended is not under way again behind the first page, whatever the clock said", async (options) => {
+  const wallet = payingWallet({ ...options, module: withPayments(1) });
+  const { client, module } = wallet;
+  const [row] = module.rows;
+  const payment = module.payments.get(row.paymentHash);
+  row.phase = "sending";
+  payment.status = "PENDING";
+  assert.equal((await client.snapshot()).activity[0].status, "pending");
+  // The clock of the wallet's machine is set back before it fails.
+  Object.assign(row, { phase: "failed", updatedAt: row.updatedAt - 600000 });
+  payment.status = "FAILED";
+  withPayments(150, module);
+  for (const read of [2, 1]) {
+    pages(wallet);
+    const { activity } = await client.snapshot();
+    assert.equal(activity.find(({ paymentHash }) => paymentHash === row.paymentHash).status, "failed");
+    assert.equal(pages(wallet).length, read);
+  }
+});
+
+both("a request behind the first page runs out, and shows what came when it was paid after all", async (options) => {
+  const wallet = payingWallet(options);
+  const { client, module, clock } = wallet;
+  const { paymentHash } = await client.receive(await client.quoteReceive({ amountUnits: "1250" }));
+  withPayments(150, module);
+  const shown = async () => {
+    const { status, asset } = (await client.snapshot()).activity.find((row) => row.paymentHash === paymentHash);
+    return [status, asset.units];
+  };
+  assert.deepEqual(await shown(), ["pending", "1250"]);
+  clock.now += 11 * 60000;
+  assert.deepEqual(await shown(), ["expired", "1250"]);
+  // Nothing more is asked of one that is over.
+  pages(wallet);
+  assert.deepEqual(await shown(), ["expired", "1250"]);
+  assert.deepEqual(pages(wallet), ["first"]);
+  module.pay(paymentHash, "1240");
+  assert.deepEqual(await shown(), ["completed", "1240"]);
+});
+
 /** An app that has just started on a wallet with old requests: two in units, one in bitcoin, and that many payments since. */
 async function withOldRequests(count, options) {
   const module = new AssetModule();

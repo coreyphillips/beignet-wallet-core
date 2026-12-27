@@ -391,9 +391,16 @@ function paymentRow(entry, hash, engine) {
     asset: { ...readAssetPart(entry), ...(lost ? { lost: true } : {}) },
   };
 }
-/** Whether one try of a payment came after another. None comes after the one that has paid, whatever the clock said. */
-export const isLater = (one, other) =>
-  (one.phase === "paid") === (other.phase === "paid") ? one.at > other.at : one.phase === "paid";
+/**
+ * Whether the payment of an invoice that the engine lists can be another one
+ * than this try of it in units. `old` says that the module named the try
+ * before and not in this read, so that it may have failed since.
+ */
+function isAnother({ phase, old }, { asset, status }) {
+  if (phase === "paid" || status === "failed") return false;
+  if (!asset) return old || phase !== "sending";
+  return status === "completed" ? old || phase === "failed" : old && phase === "failed";
+}
 /**
  * Folds the module's history into a read's rows, by row ID. The engine lists an
  * asset payment too, in sats and under the same payment hash, and a switch by
@@ -404,7 +411,7 @@ export function mergeAssetHistory(rows, history) {
   const seen = new Set();
   const entries = listOf(history, "rows")
     .filter((entry) => countOrNull(entry?.at) > 0)
-    .sort((a, b) => isLater(b, a) - isLater(a, b));
+    .sort((a, b) => b.at - a.at);
   for (const entry of entries) {
     let row;
     if (entry.kind === "switch") {
@@ -413,10 +420,10 @@ export function mergeAssetHistory(rows, history) {
     } else if (entry.kind === "send" || entry.kind === "receive") {
       const hash = hexOrNull(entry.paymentHash ?? (entry.kind === "send" ? entry.id : null));
       const engine = rows.get(`payment:${hash}`);
-      // An invoice whose payment in units failed, or may never have begun, may have been paid in bitcoin since.
-      const inBitcoin = entry.kind === "send" && engine && !engine.asset && engine.status !== "failed" &&
-        ["failed", "uncertain"].includes(paymentStatus(entry.phase));
-      if (hash && !inBitcoin) row = paymentRow(entry, hash, engine);
+      if (entry.kind === "send" && engine && isAnother(entry, engine)) {
+        // An invoice says the same of itself whichever way it is paid.
+        engine.description ||= cleanText(entry.description, 256);
+      } else if (hash) row = paymentRow(entry, hash, engine);
     }
     if (!row || seen.has(row.id)) continue;
     seen.add(row.id);
