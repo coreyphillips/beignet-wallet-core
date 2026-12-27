@@ -220,3 +220,176 @@ both("a try that never came in lends its units to no other one, whichever answer
     assert.deepEqual(shown(await here.client.snapshot()), ["completed", "4000"]);
   }
 });
+
+/**
+ * Holds back what a wallet is answered on a route. `tell` has the answer say how
+ * it stands now, unless it was told before, and `release` lets it go.
+ */
+function hold({ routes }, path) {
+  const route = routes[path];
+  const held = [];
+  routes[path] = (...given) => new Promise((resolve) => held.push({ given, resolve }));
+  const tell = () => held.forEach((each) => { each.answer ??= route(...each.given); });
+  return {
+    tell,
+    async release() {
+      routes[path] = route;
+      tell();
+      for (const { resolve, answer } of held) resolve(answer);
+      await settle();
+    },
+  };
+}
+// How a payment ends, and whether what the module says of it first, in its history and by the
+// payment hash, is from before that (0) or from when the next try was on its way (1).
+const ENDS = [["paid again", 0, 0], ["paid again", 0, 1], ["paid again", 1, 0], ["paid again", 1, 1], ["paid", 0, 0], ["paid in bitcoin", 0, 0]];
+// What the module answers when it is asked once more.
+const AGAIN = { "how it ended": [], nothing: ["unanswered"], "no figures": [(run) => ({ ...run(), feeUnits: null })] };
+
+both("a payment that ends while a refresh reads shows what it took, and not what a try before it would have", async (options) => {
+  for (const by of ["here", "there", "there, after one from here that was lost"]) for (const [ends, ...told] of ENDS)
+    for (const last of [0, 1, 2]) for (const [again, faults] of Object.entries(AGAIN)) {
+      const order = JSON.stringify({ by, ends, told, last, again });
+      const module = new AssetModule();
+      const store = appStore();
+      const { bolt11, paymentHash } = module.invoice({ sats: null, expiry: 24 * 3600 });
+      const [here, there] = [payingWallet({ ...options, module, store }), payingWallet({ ...options, module })];
+      const pay = async ({ client }, amountUnits, phase) => {
+        module.ends = phase;
+        await client.send(await client.prepareSend({ request: bolt11, amountUnits }));
+      };
+      const shown = ({ activity }) => {
+        const { status, asset } = activity.find((row) => row.paymentHash === paymentHash);
+        return [status, asset?.units];
+      };
+      if (by.includes("lost")) {
+        module.faults.start = ["unsent"];
+        await pay(here, "9000", "sending");
+        // It cannot begin any more.
+        module.clock.now += 200000;
+        await here.client.snapshot();
+      }
+      await pay(by === "here" ? here : there, "6000", "sending");
+      const held = ["/x/assets/history", "/x/assets/send", "/payments"].map((path) => hold(here, path));
+      const tell = (time) => told.forEach((when, i) => when === time && held[i].tell());
+      const refresh = here.client.snapshot();
+      await settle();
+      tell(0);
+      module.settle(module.rows[0], ends === "paid" ? "paid" : "failed");
+      if (ends === "paid again") await pay(there, "4000", "sending");
+      tell(1);
+      if (ends === "paid again") module.settle(module.rows[0], "paid");
+      if (ends === "paid in bitcoin")
+        module.payments.set(paymentHash, { ...module.payments.get(paymentHash), status: "COMPLETED", auxiliary: undefined });
+      module.faults.look = [...faults];
+      held.push(...held.splice(last, 1));
+      for (const { release } of held) await release();
+      const took = { "paid again": "4000", paid: "6000" }[ends];
+      const known = ["completed", took && again !== "how it ended" ? null : took];
+      assert.deepEqual(shown(await refresh), known, order);
+      assert.deepEqual(store.rows().map((row) => [row.status, row.asset?.units]), [known], order);
+      assert.deepEqual(shown(await here.client.snapshot()), ["completed", took], order);
+    }
+});
+
+both("an invoice that was paid in bitcoin stays so, whatever the module says of a try of it in units", async (options) => {
+  for (const by of ["here", "there"]) for (const phase of ["uncertain", "sending", "paid"]) {
+    const module = new AssetModule();
+    const store = appStore();
+    const { bolt11, paymentHash } = module.invoice();
+    const [here, there] = [payingWallet({ ...options, module, store }), payingWallet({ ...options, module })];
+    const { client } = { here, there }[by];
+    module.ends = "uncertain";
+    const review = await client.prepareSend({ request: bolt11 });
+    await client.send(review);
+    await here.client.snapshot();
+    // The engine never had a record of that try, so nothing there kept the invoice from being paid in bitcoin.
+    module.payments.set(paymentHash, { ...module.payments.get(paymentHash), status: "COMPLETED", auxiliary: undefined });
+    module.rows[0].phase = phase;
+    for (const time of ["at first", "and later"]) {
+      const { status, asset } = (await here.client.snapshot()).activity.find((row) => row.paymentHash === paymentHash);
+      if (by === "here" && phase === "uncertain") assert.equal((await client.send(review)).status, phase, time);
+      assert.deepEqual([[status, asset], ...store.rows().map((row) => [row.status, row.asset])], [["completed", undefined], ["completed", undefined]], `${by}, ${phase}, ${time}`);
+    }
+  }
+});
+
+both("the newest try is the one that was paid, also while the module says that it is on its way", async (options) => {
+  for (const history of [[], ["unanswered"]]) for (const again of [false, true]) {
+    const module = new AssetModule();
+    const { bolt11, paymentHash } = module.invoice({ sats: null });
+    const [here, there] = [payingWallet({ ...options, module }), payingWallet({ ...options, module })];
+    module.ends = "sending";
+    await here.client.send(await here.client.prepareSend({ request: bolt11, amountUnits: "6000" }));
+    if (again) {
+      module.settle(module.rows[0], "failed");
+      await there.client.send(await there.client.prepareSend({ request: bolt11, amountUnits: "4000" }));
+    }
+    module.payments.get(paymentHash).status = "COMPLETED";
+    module.faults.history = history;
+    const { release } = hold(here, "/x/assets/send");
+    const refresh = here.client.snapshot();
+    await settle();
+    await release();
+    const { status, asset } = (await refresh).activity.find((row) => row.paymentHash === paymentHash);
+    assert.deepEqual([status, asset.units], ["completed", again ? "4000" : "6000"], JSON.stringify({ history, again }));
+  }
+});
+
+both("a payment that is on its way takes nothing from a try that has failed, or that may have", async (options) => {
+  for (const [first, answers, auxiliary, expected] of [
+    // In bitcoin, and then in units again.
+    ["failed", true, undefined, ["pending", undefined]],
+    ["sending", false, undefined, ["pending", undefined]],
+    ["failed", false, true, ["pending", null]],
+    // This is that try itself: the engine's list is from before it failed.
+    ["failed", true, true, ["failed", "6000"]],
+  ]) {
+    const module = new AssetModule();
+    const { bolt11, paymentHash } = module.invoice();
+    const [here, there] = [payingWallet({ ...options, module }), payingWallet({ ...options, module })];
+    module.ends = first;
+    await there.client.send(await there.client.prepareSend({ request: bolt11 }));
+    await here.client.snapshot();
+    Object.assign(module.payments.get(paymentHash), { status: "PENDING", auxiliary });
+    module.faults.history = answers ? [] : ["unanswered"];
+    const { status, asset } = (await here.client.snapshot()).activity.find((row) => row.paymentHash === paymentHash);
+    assert.deepEqual([status, asset?.units], expected, JSON.stringify({ first, answers, auxiliary }));
+  }
+});
+
+both("a refresh asks once more only for what the engine calls paid and the module does not", async (options) => {
+  const module = new AssetModule();
+  const [here, there] = [payingWallet({ ...options, module }), payingWallet({ ...options, module })];
+  const pay = async ({ client }, ends) => {
+    module.ends = ends;
+    await client.send(await client.prepareSend({ request: module.invoice().bolt11 }));
+    return module.rows[0];
+  };
+  const open = [await pay(there, "sending"), await pay(there, "uncertain")];
+  for (const by of [here, there]) await pay(by, "paid");
+  // A try that failed, of an invoice that was then paid in bitcoin.
+  const { paymentHash } = await pay(there, "failed");
+  Object.assign(module.payments.get(paymentHash), { status: "COMPLETED", auxiliary: undefined });
+  // The engine calls a request paid before its units are counted.
+  module.take((await there.client.receive(await there.client.quoteReceive({ amountUnits: "1250" }))).paymentHash);
+  const asked = () => here.asked("/x/assets/send").length;
+  const before = asked();
+  await here.client.snapshot();
+  assert.equal(asked(), before);
+  const { release } = hold(here, "/payments");
+  const refresh = here.client.snapshot();
+  await settle();
+  for (const row of open) module.settle(row, "paid");
+  module.faults.look = ["unanswered", async (run) => {
+    await settle();
+    return run();
+  }];
+  await release();
+  const units = ({ activity }) => activity.filter((row) => open.some((each) => each.paymentHash === row.paymentHash)).map(({ asset }) => asset.units);
+  // That one is not answered keeps nothing from the other.
+  assert.deepEqual(units(await refresh).sort(), ["6000", null]);
+  assert.equal(asked(), before + 2);
+  assert.deepEqual(units(await here.client.snapshot()), ["6000", "6000"]);
+  assert.equal(asked(), before + 2);
+});
