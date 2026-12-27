@@ -914,6 +914,28 @@ both("a request is paid once its units are counted, whatever the engine calls it
   }
 });
 
+both("a receipt stands while the module waits for the rest of it, and shows what was left in the end", async (options) => {
+  for (const [ends, end] of [
+    [(module, hash) => module.pay(hash, "600"), ["completed", "600", undefined]],
+    [(module, hash) => module.takeBack(hash), ["failed", "1250", true]],
+  ]) {
+    const { client, module } = payingWallet(options);
+    const request = await client.receive(await client.quoteReceive({ amountUnits: "1250" }));
+    const shown = async () => {
+      const { status, asset } = await only(client);
+      return [status, asset.units, asset.lost];
+    };
+    module.pay(request.paymentHash);
+    assert.deepEqual(await shown(), ["completed", "1250", undefined]);
+    // A part of it was taken back on chain, and another can still come.
+    module.asked(request.paymentHash).phase = "waiting";
+    assert.deepEqual(await shown(), ["completed", "1250", undefined]);
+    assert.equal((await client.getReceiveStatus(request)).phase, "waiting");
+    ends(module, request.paymentHash);
+    assert.deepEqual(await shown(), end);
+  }
+});
+
 both("a request whose answer was lost is asked for again, and is the same invoice", async (options) => {
   const wallet = payingWallet(options);
   const { client, module } = wallet;
