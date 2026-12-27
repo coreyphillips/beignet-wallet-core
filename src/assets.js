@@ -366,13 +366,13 @@ const PAYMENT_STATUS = new Map([
 export const paymentStatus = (phase) => PAYMENT_STATUS.get(phase) ?? "uncertain";
 /**
  * An asset payment by the module's row and the engine's, where it lists the
- * payment. Either can say first that it has ended. Only `lost` outranks a
- * completed one: the payer's node took the units back on chain.
+ * payment. Either can say first that one from here has arrived. Of one to here
+ * the module alone says how it stands: the engine calls it paid before the
+ * units are counted, and goes on when the payer's node has taken them back.
  */
 function paymentRow(entry, hash, engine) {
   const lost = entry.phase === "lost";
-  const ended = (engine?.status === "completed" && !lost) || (engine?.status === "expired" && entry.phase === "waiting");
-  const status = ended ? engine.status : paymentStatus(entry.phase);
+  const status = entry.kind === "send" && engine?.status === "completed" ? engine.status : paymentStatus(entry.phase);
   const kind = entry.kind === "send" ? "sent" : status === "completed" || lost ? "received" : "request";
   return {
     ...engine,

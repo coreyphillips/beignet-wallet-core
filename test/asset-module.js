@@ -310,22 +310,26 @@ export class AssetModule {
     };
   }
   expire(row) {
-    if (row.kind !== "receive" || row.phase !== "waiting") return;
+    if (row.kind !== "receive" || row.phase !== "waiting" || this.payments.has(row.paymentHash)) return;
     if (this.clock.now >= this.endOf(this.invoiceOf(row.paymentHash))) Object.assign(row, { phase: "expired", updatedAt: this.clock.now });
+  }
+  /** The engine takes the payment of a request, whose units are counted later. */
+  take(paymentHash) {
+    const { sats: amountSats } = this.asked(paymentHash);
+    Object.assign(this.invoiceOf(paymentHash), { status: "PAID", auxiliary: true });
+    this.payments.set(paymentHash, { paymentHash, direction: "INCOMING", status: "COMPLETED", amountSats, auxiliary: true, createdAt: this.clock.now });
   }
   /** Somebody pays the request. */
   pay(paymentHash, units = this.asked(paymentHash).units) {
-    const row = Object.assign(this.asked(paymentHash), { phase: "paid", units, updatedAt: this.clock.now });
-    Object.assign(this.invoiceOf(paymentHash), { status: "PAID", auxiliary: true });
+    this.take(paymentHash);
+    Object.assign(this.asked(paymentHash), { phase: "paid", units, updatedAt: this.clock.now });
     this.units += BigInt(units);
-    this.payments.set(paymentHash, {
-      paymentHash, direction: "INCOMING", status: "COMPLETED", amountSats: row.sats, auxiliary: true, createdAt: this.clock.now,
-    });
   }
   /** Its payer's node takes the units back on chain. The engine goes on calling it paid. */
   takeBack(paymentHash) {
-    const row = Object.assign(this.asked(paymentHash), { phase: "lost", updatedAt: this.clock.now });
-    this.units -= BigInt(row.units);
+    const row = this.asked(paymentHash);
+    if (row.phase === "paid") this.units -= BigInt(row.units);
+    Object.assign(row, { phase: "lost", updatedAt: this.clock.now });
   }
 }
 

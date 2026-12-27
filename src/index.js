@@ -1048,6 +1048,9 @@ const overturns = (row) =>
   row.status !== "completed" &&
   (droppedChannelSend(row) || row.asset?.lost === true || (!!row.conversion && row.status !== "uncertain"));
 
+/** A request whose units have not come yet, where the engine alone had called it paid. */
+const isUncounted = (row, previous) => row.kind === "request" && unitsKnown(row) && previous.asset?.units === null;
+
 /**
  * Fold one read into what the wallet already knew. `known` is the wallet's
  * ledger of completed rows by id; `read` is this snapshot's rows. A read row
@@ -1068,7 +1071,7 @@ function restoreActivity(known, read) {
     // Drain progress comes from the durable coordinator, including a shallow
     // reorg or completed cancellation. Its current settlement state wins.
     // So does a dropped composite: only its record's stage completed it.
-    if (previous && row.status !== "completed" && !row.drain && !overturns(row))
+    if (previous && row.status !== "completed" && !row.drain && !overturns(row) && !isUncounted(row, previous))
       return { ...previous };
     return keepKnown(row, previous);
   });
@@ -4698,8 +4701,9 @@ export class WalletClient {
         (row) => row.paymentHash === request.paymentHash,
       );
       // Self-pay/outgoing records remain separate; never relabel them as income.
-      // Nor units their payer took back, whatever the engine's record says.
-      if (existing?.kind === "sent" || existing?.asset?.lost) continue;
+      // Nor units that have not come yet, or that their payer took back,
+      // whatever the engine's record says.
+      if (existing?.kind === "sent" || existing?.asset?.lost || (unitsKnown(existing) && existing.status !== "completed")) continue;
       const observation = cache.get(request.paymentHash);
       const status = observation?.status;
       const received = status && status.phase !== "waiting";

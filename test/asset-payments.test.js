@@ -859,6 +859,38 @@ both("a request says when it is paid, taken back or over, in units", async (opti
   }
 });
 
+both("a request is paid once its units are counted, whatever the engine calls it before", async (options) => {
+  for (const [ends, phase, asset] of [
+    [(module, hash) => module.pay(hash, "1249"), "completed", { unit: asUnit(dollar), units: "1249" }],
+    [(module, hash) => module.takeBack(hash), "failed", { unit: asUnit(dollar), units: "1250", lost: true }],
+  ]) {
+    const store = appStore();
+    const { client, module, clock, routes } = payingWallet({ ...options, store });
+    const request = await client.receive(await client.quoteReceive({ amountUnits: "1250" }));
+    // An app that hears of it from the engine alone at first.
+    const late = payingWallet({ ...options, module });
+    module.take(request.paymentHash);
+    module.faults.history = ["unanswered"];
+    const { kind, status, asset: heard } = await only(late.client);
+    assert.deepEqual([kind, status, heard], ["received", "completed", { unit: "unknown", units: null }]);
+    const shown = async () => {
+      const [row, other, said] = [await only(client), await only(late.client), await client.getReceiveStatus(request)];
+      assert.deepEqual([other.kind, other.status, other.asset], [row.kind, row.status, row.asset]);
+      return [row.kind, row.status, row.asset, said.phase, said.asset];
+    };
+    // One that was linked with an address by hand is saved with the wallet.
+    const linked = { ...request, uri: `bitcoin:${ADDRESS}?lightning=${request.bolt11}`, address: ADDRESS, bitcoinTracking: "ambiguous" };
+    for (const requests of [[], [linked]]) {
+      routes["/receive/requests"] = { requests };
+      clock.now = request.expiresAt + MINUTE;
+      assert.deepEqual(await shown(), ["request", "pending", { unit: asUnit(dollar), units: "1250", feeUnits: "0" }, "waiting", undefined]);
+    }
+    assert.deepEqual(store.rows(), []);
+    ends(module, request.paymentHash);
+    assert.deepEqual(await shown(), ["received", phase, { feeUnits: "0", ...asset }, phase, asset]);
+  }
+});
+
 both("a request whose answer was lost is asked for again, and is the same invoice", async (options) => {
   const wallet = payingWallet(options);
   const { client, module } = wallet;
