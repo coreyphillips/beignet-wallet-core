@@ -741,17 +741,25 @@ both("a payment belongs to the wallet it was made in", async (options) => {
   await assert.rejects(client.send(review), { code: /INVALID_REVIEW|NOT_LFBW|NOT_FOUND/ });
 });
 
-both("what is asked of a wallet is not answered by another one that is chosen meanwhile", async (options) => {
+both("what is asked of a wallet is not asked of another one that is chosen meanwhile, nor answered by it", async (options) => {
   for (const name of Object.keys(calls(payingWallet(options)))) {
-    const wallet = payingWallet(options);
-    let go;
-    wallet.routes[RECORD] = () => new Promise((resolve) => { go = () => resolve(wallet.record); });
-    const refused = assert.rejects(calls(wallet)[name](), { code: "WALLET_CHANGED" }, name);
-    await settle();
-    wallet.client.selectWallet("wallet-2");
-    go();
-    await refused;
-    assert.deepEqual(wallet.calls.filter(({ wallet: id }) => id === "wallet-2"), [], name);
+    const before = payingWallet(options);
+    await calls(before)[name]().catch(() => {});
+    // The other one is chosen during each of its requests in turn.
+    for (const path of new Set(before.calls.map((call) => call.path))) {
+      const wallet = payingWallet(options);
+      const { client, routes, record } = wallet;
+      const act = calls(wallet)[name];
+      const answer = routes[path] ?? record;
+      let go;
+      routes[path] = (...asked) => new Promise((resolve) => { go = () => resolve(typeof answer === "function" ? answer(...asked) : answer); });
+      const refused = assert.rejects(act(), { code: "WALLET_CHANGED" }, `${name}, ${path}`);
+      await settle();
+      client.selectWallet("wallet-2");
+      go();
+      await refused;
+      assert.deepEqual(wallet.calls.filter(({ wallet: id }) => id === "wallet-2"), [], `${name}, ${path}`);
+    }
   }
 });
 

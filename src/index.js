@@ -3506,6 +3506,7 @@ export class WalletClient {
       if (fixed) error.message = invoiceMessage(error);
       throw error;
     });
+    this._assertEpoch(epoch);
     // The module refuses what was paid in units, and says how that stands. The
     // engine knows what was paid in bitcoin too, before a switch.
     await this._checkLightningPaymentHash(paymentHash);
