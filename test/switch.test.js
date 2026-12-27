@@ -83,6 +83,17 @@ both("what stops a switch is a code in this package's words, with the time to as
   assert.equal((await client.canConvert(DOLLAR)).reason, "INVALID_RESPONSE");
 });
 
+both("a switch says that unpaid invoices cannot be paid after it, however many there are", async (options) => {
+  const message = "Invoices you made in the current unit that are still unpaid can no longer be paid after the switch.";
+  for (const count of [{ count: 1 }, { count: 3 }, {}]) {
+    const warnings = [{ code: "UNPAID_INVOICES", ...count }];
+    const { client } = await switching({ [CHECK]: { can: true, reason: null, needs: null, warnings }, [QUOTE]: quoted({ warnings }) }, options);
+    const shown = [{ code: "UNPAID_INVOICES", message, ...count }];
+    assert.deepEqual(await client.canConvert(DOLLAR), { can: true, warnings: shown });
+    assert.deepEqual((await client.quoteConversion({ to: DOLLAR })).warnings, shown);
+  }
+});
+
 both("an answer that does not read is never a yes", async (options) => {
   const { client, routes } = await switching({}, options);
   for (const answer of [() => null, "yes", [], {}, { can: "yes" }, { can: 1 }]) {

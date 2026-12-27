@@ -65,6 +65,7 @@ const MESSAGES = new Map([
   ["PRIMARY_SHORT", "Your primary node does not have enough for this switch."],
   ["PRIMARY_DECLINED", "Your primary node declined the switch."],
   ["BACKUP_MISSING", "This wallet has no backup, so it cannot switch to an asset."],
+  ["UNPAID_INVOICES", "Invoices you made in the current unit that are still unpaid can no longer be paid after the switch."],
   ["starting", "The switch is starting."],
   ["agreeing", "Your wallet and your primary node are agreeing on the switch."],
   ["confirming", "The switch is waiting for its transaction to confirm. You cannot send or receive until it is done."],
