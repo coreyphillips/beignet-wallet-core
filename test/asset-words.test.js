@@ -68,7 +68,7 @@ both("a primary that has had enough for the day says when to come back", async (
     [-MINUTE, "an hour"], [900 * HOUR, "24 hours"],
   ]) {
     const retryAt = clock.now + wait;
-    const message = `Your primary node has reached its limit for the day. Try again in ${hours}.`;
+    const message = `That is over your primary node's limit for the day. Try again in ${hours}.`;
     plain(message);
     const answer = refusal("PRIMARY_DAILY_LIMIT", { details: { retryAt } });
     for (const path of ["send", "receive", "switch"]) routes[`/x/assets/${path}/quote`] = answer;

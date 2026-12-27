@@ -24,7 +24,7 @@ const given = (key, value) => (value === null ? {} : { [key]: value });
 export const listOf = (value, key) => [value, value?.[key]].find(Array.isArray) ?? [];
 
 const NOT_MADE = "The switch was not made. Nothing was traded.";
-const FULL_FOR_TODAY = "Your primary node has reached its limit for the day.";
+const FULL_FOR_TODAY = "That is over your primary node's limit for the day.";
 // One sentence for each code an app can meet and each phase of a switch. The
 // module's own text is never shown: it can hold what another node wrote.
 const MESSAGES = new Map([
