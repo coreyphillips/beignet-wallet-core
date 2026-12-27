@@ -435,6 +435,7 @@ export interface SendReview {
   id: string;
   destination: string;
   description: string;
+  /** An invoice that asks for a part of a sat is paid exactly that, and this is its amount rounded up. */
   amountSats: number;
   /** The Lightning fee cap, or the estimated network fees for a drain. */
   feeSats: number;
@@ -908,7 +909,10 @@ export type ParsedPayment =
       kind: "bolt11";
       invoice: string;
       network: string;
+      /** Null when the invoice names no amount. One that asks for a part of a sat is rounded up. */
       amountSats: number | null;
+      /** The exact amount, only where `amountSats` is rounded up. */
+      amountMsat?: string;
       warnings: PaymentWarning[];
     }
   | {

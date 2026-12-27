@@ -241,15 +241,13 @@ test("whole-satoshi parsing never rounds or accepts exponent notation", () => {
   assert.equal(btcStringToSats("0.000000001").ok, false);
 });
 
-test("routing rejects wrong networks, bidi controls, duplicate conflicting amounts and fractional-sat invoices", () => {
+test("routing rejects wrong networks, bidi controls and duplicate conflicting amounts", () => {
   assert.equal(parsePayment(ADDRESS, { network: "regtest" }).kind, "invalid");
   assert.equal(parsePayment("\u202e" + ADDRESS).kind, "invalid");
   assert.equal(
     parsePayment(`bitcoin:${ADDRESS}?amount=0.0001&amount=0.0002`).kind,
     "invalid",
   );
-  const fractional = bech32Encode("lnbc10p", new Array(111).fill(0));
-  assert.equal(parsePayment(fractional).code, "FRACTIONAL_SAT_INVOICE");
 });
 
 test("a bitcoin: request's field names are read in any case, as BIP 321 writes them", () => {
