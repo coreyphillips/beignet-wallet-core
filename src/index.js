@@ -3487,7 +3487,7 @@ export class WalletClient {
     const quote = readPaymentQuote(answer, paymentHash, unit.assetId);
     requires(quote && (fixed === null || quote.amountSats === fixed), assetMessage("INVALID_RESPONSE"), "INVALID_RESPONSE");
     requires(quote.expiresAt > this._now(), assetMessage("QUOTE_EXPIRED"), "QUOTE_EXPIRED");
-    const { id, amountSats, units, feeUnits, totalUnits, carrierSats } = quote;
+    const { id, amountSats, units, feeUnits, totalUnits, carrierSats, expiresAt } = quote;
     const review = {
       id,
       destination: target.invoice,
@@ -3499,7 +3499,7 @@ export class WalletClient {
       unit, units, feeUnits, totalUnits, carrierSats,
       route: "lightning",
       paymentHash,
-      expiresAt: Math.min(this._now() + 60000, quote.expiresAt),
+      expiresAt,
       warnings: (parsed.warnings || []).map((w) => w.message),
     };
     this._sendReviews.set(id, { review: clone(review), walletId });
@@ -3955,6 +3955,7 @@ export class WalletClient {
       feeSats: 0,
       netSats: amountSats,
       unit, units, openingFeeUnits, netUnits,
+      // The invoice ends with the price, so it is made while most of that is left.
       expiresAt: Math.min(this._now() + 60000, read.expiresAt),
       warnings: [],
     };

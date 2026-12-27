@@ -30,8 +30,9 @@ export class AssetModule {
     this.unit = dollar;
     this.units = 120000n;
     this.room = 376242n;
-    /** The primary's price. */
+    /** The primary's price, and how long it holds one for a payment. */
     this.price = { units: 3n, sats: 5n };
+    this.holds = MINUTE;
     /** The history, newest first. */
     this.rows = [];
     this.quotes = new Map();
@@ -213,7 +214,7 @@ export class AssetModule {
     const stopped = this.stopped(paymentHash, total);
     if (stopped) return stopped;
     const quoteId = this.newId("5d");
-    const expiresAt = Math.min(this.clock.now + MINUTE, this.endOf(invoice));
+    const expiresAt = Math.min(this.clock.now + this.holds, this.endOf(invoice));
     this.quotes.set(quoteId, { paymentHash, description, msat, expiresAt });
     return {
       quoteId, paymentHash, assetId: this.unit.assetId, amountUnits: String(units), feeUnits: String(fee), totalUnits: String(total),
@@ -282,7 +283,9 @@ export class AssetModule {
     if (!this.asked(quoteId)) {
       const quote = this.quotes.get(quoteId);
       if (!quote || this.clock.now >= quote.expiresAt) return said("QUOTE_EXPIRED", 410);
-      const { paymentHash } = this.invoice({ msat: quote.msat, description, expiry: 600, own: true });
+      // The invoice ends with its price.
+      const expiry = Math.floor((quote.expiresAt - this.clock.now) / 1000);
+      const { paymentHash } = this.invoice({ msat: quote.msat, description, expiry, own: true });
       this.add({ id: quoteId, kind: "receive", phase: "waiting", units: quote.amountUnits, sats: quote.invoiceSats, paymentHash, description });
     }
     return this.requested(this.asked(quoteId));

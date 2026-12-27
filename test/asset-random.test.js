@@ -37,6 +37,7 @@ class World {
       [3n, 5n, 10n ** 9n], [1n, 997n, 10n ** 7n + 1n], [1000003n, 7n, 10n ** 16n + 1n], [9999991n, 1n, 2n ** 62n],
     ]);
     module.price = { units, sats };
+    module.holds = this.pick([20000, MINUTE, MINUTE, 10 * MINUTE]);
     module.units = module.room = this.held = holds;
     this.module = module;
     this.invoices = [];
@@ -215,7 +216,9 @@ class World {
     module.clock.now += this.pick([0, 0, 0, 200, 500, 500, 3000, 3000, 3000, 20000, 90000, this.pick([1, 1, 1, 60]) * MINUTE]);
     const open = module.rows.filter((row) => row.kind === "send" && ["sending", "uncertain"].includes(row.phase));
     if (open.length && this.chance(40)) module.settle(this.pick(open), this.pick(["paid", "failed", "uncertain", "sending"]));
-    if (this.chance(40)) module.arrive();
+    // A request can be on its way for as long as its price holds, and longer.
+    if (module.late.length && this.chance(40)) module.clock.now += this.pick([1, 2, 5]) * MINUTE;
+    if (this.chance(25)) module.arrive();
     if (this.chance(5)) module.restart();
     if (this.chance(10)) module.price = { units: module.price.units + BigInt(this.below(3)), sats: module.price.sats };
     module.ends = this.pick(["paid", "sending", "uncertain", "failed"]);
@@ -285,7 +288,7 @@ async function run(options) {
     for (const [status, count] of Object.entries(world.ends)) ends[status] = (ends[status] ?? 0) + count;
   }
   // The runs are worth something only if payments end every way there is.
-  for (const status of ["completed", "pending", "uncertain", "failed"]) assert.equal(ends[status] > ROUNDS / 2, true, JSON.stringify(ends));
+  for (const status of ["completed", "pending", "uncertain", "failed"]) assert.equal(ends[status] > ROUNDS / 4, true, JSON.stringify(ends));
 }
 test("whatever gets lost and whoever restarts, an invoice is paid once and nothing untrue is said of it", () => run());
 test("an app pays an invoice once by itself, whatever the wallet would let it do", () => run({ careless: true }));

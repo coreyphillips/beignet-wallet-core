@@ -140,15 +140,15 @@ both("units are for a wallet that holds them", async (options) => {
   assert.deepEqual(without.calls.map(({ path }) => path), [RECORD, RECORD]);
 });
 
-both("a review ends with its price, or after a minute", async (options) => {
+both("a review ends with its price", async (options) => {
   const { client, module, routes, clock } = payingWallet(options);
   // The module's price ends with the invoice too.
   assert.equal((await client.prepareSend({ request: module.invoice({ expiry: 30 }).bolt11 })).expiresAt, NOW + 30000);
-  const answer = routes[PRICE];
-  for (const [quote, ends] of [[5 * MINUTE, MINUTE], [20000, 20000]]) {
-    routes[PRICE] = async (body) => ({ ...await answer(body), expiresAt: clock.now + quote });
-    assert.equal((await client.prepareSend({ request: module.invoice().bolt11 })).expiresAt, NOW + ends);
+  for (const holds of [20000, 5 * MINUTE]) {
+    module.holds = holds;
+    assert.equal((await client.prepareSend({ request: module.invoice().bolt11 })).expiresAt, NOW + holds);
   }
+  const answer = routes[PRICE];
   routes[PRICE] = async (body) => ({ ...await answer(body), expiresAt: clock.now });
   await assert.rejects(client.prepareSend({ request: module.invoice().bolt11 }), { code: "QUOTE_EXPIRED", message: assetMessage("QUOTE_EXPIRED") });
   routes[PRICE] = answer;
@@ -409,6 +409,21 @@ both("a payment that never reached the wallet can begin until its price has run 
   const again = await client.prepareSend({ request: invoice.bolt11 });
   assert.equal((await client.send(again)).status, "completed");
   assert.equal((await only(client)).status, "completed");
+  assert.equal(module.paid.length, 1);
+});
+
+both("a payment is not called failed while its request can still arrive, however long its price holds", async (options) => {
+  const wallet = payingWallet(options);
+  const { client, module, clock } = wallet;
+  module.holds = 10 * MINUTE;
+  const review = await client.prepareSend({ request: module.invoice().bolt11 });
+  module.faults.start = ["late"];
+  assert.equal((await client.send(review)).status, "uncertain");
+  clock.now += 10 * MINUTE - 1;
+  assert.equal((await only(client)).status, "uncertain");
+  module.arrive();
+  assert.equal((await only(client)).status, "completed");
+  assert.equal((await client.send(review)).status, "completed");
   assert.equal(module.paid.length, 1);
 });
 
