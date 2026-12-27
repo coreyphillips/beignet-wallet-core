@@ -30,6 +30,7 @@ const clients: WalletClientInterface[] = [
   new DemoWalletClient(),
   new DemoWalletClient({ unit: DEMO_ASSETS[0]?.assetId ?? null }),
   new DemoWalletClient({ unit: null, now: () => 0, switchEnds: "returned" }),
+  new DemoWalletClient({ unit: DEMO_ASSETS[1]?.assetId, sendEnds: "uncertain", receiveEnds: "lost" }),
   new WalletClient(connection),
 ];
 async function verifyContract(
@@ -122,6 +123,23 @@ async function verifyContract(
     price.gives.unit === null ? String(price.gives.sats) : formatUnits(price.gives.units, price.gives.unit.decimals);
   const switched: Conversion = await client.convert(price);
   const stands: string = (await client.getConversion(switched.id ?? price.id)).message;
+  // An app shows a payment in the unit of its review, and a request in the unit of its quote.
+  const inUnits = await client.prepareSend({ request: receive.bolt11, amountUnits: typed });
+  const leaves: string =
+    inUnits.unit && inUnits.totalUnits
+      ? formatUnits(inUnits.totalUnits, inUnits.unit.decimals)
+      : String(inUnits.totalSats);
+  const carrier: number | undefined = inUnits.carrierSats;
+  const took: string | null | undefined = (await client.send(inUnits)).asset?.units;
+  const asked = await client.receive(await client.quoteReceive({ amountUnits: typed }));
+  const asks: string = asked.unit && asked.units ? formatUnits(asked.units, asked.unit.decimals) : String(asked.amountSats);
+  const outcome = await client.getReceiveStatus(asked);
+  const takenBack: boolean = outcome.phase === "failed" && outcome.asset?.lost === true;
+  void leaves;
+  void carrier;
+  void took;
+  void asks;
+  void takenBack;
   void again;
   void why;
   void pays;

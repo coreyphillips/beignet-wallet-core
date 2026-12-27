@@ -6,6 +6,7 @@ import {
   lfbwStatus,
   planInvoice,
   homeChannel,
+  isClosed,
   primaryKeys,
   retainedKeys,
   arrivingFundsNote,
@@ -27,6 +28,8 @@ import {
   assetMessage,
   fillAsset,
   fillConversion,
+  idOrNull,
+  invoiceMessage,
   isUnderWay,
   keepAsset,
   keepSwitch,
@@ -36,17 +39,37 @@ import {
   mergeAssetHistory,
   nameAsset,
   nameAssets,
+  paymentStatus,
   readAsset,
   readAssetPart,
   readCheck,
   readConversion,
+  readPayment,
+  readPaymentQuote,
   readQuote,
+  readRequest,
+  readRequestQuote,
   readState,
-  switchId,
+  refusalMessage,
+  requestInUnits,
+  sentRow,
   switchRow,
   unitsOrNull,
 } from "./assets.js";
-import { DEMO_ASSETS, demoBalance, demoEnds, demoHolding, demoQuote, demoSwitch } from "./demo-assets.js";
+import {
+  DEMO_ASSETS,
+  DEMO_RECEIVE_ENDS,
+  DEMO_SEND_ENDS,
+  demoBalance,
+  demoEnds,
+  demoHolding,
+  demoPrice,
+  demoQuote,
+  demoRequest,
+  demoRow,
+  demoSwitch,
+  worth,
+} from "./demo-assets.js";
 import { cleanText } from "./text.js";
 export { DEMO_ASSETS, assetMessage };
 export {
@@ -71,9 +94,11 @@ export const DEFAULT_PRIMARY_URI =
 const MAX_SATS = 2_100_000_000_000_000;
 /** How long a snapshot waits for the wallet's assets once it has the bitcoin part. */
 const ASSET_WAIT_MS = 5000;
-// How long after its price has run out a switch may still turn out to have
-// started: clocks differ, and a request can be long on its way.
-const SWITCH_MARGIN_MS = 60000;
+// How long after its price has run out a switch or a payment may still turn out
+// to have started: clocks differ, and a request can be long on its way.
+const START_MARGIN_MS = 60000;
+/** The most pages of the module's history that are read in one go: all it keeps. */
+const HISTORY_PAGES = 20;
 const FUNDING_SETUP_STATES = new Set([
   "SENT_FUNDING_CREATED",
   "SENT_FUNDING_SIGNED",
@@ -260,6 +285,12 @@ const validatePubkey = (value) => {
 };
 const amountOptional = (value) =>
   value == null || value === "" ? null : positiveSats(value);
+const unitsOptional = (value) => {
+  if (value == null || value === "") return null;
+  requires(unitsOrNull(value), "Units are a whole number in a string.", "INVALID_AMOUNT");
+  requires(value !== "0", "Enter an amount greater than zero.", "INVALID_AMOUNT");
+  return value;
+};
 /** The engine prices a splice at up to 100,000 sat/kw: 400 sats per virtual byte. */
 export const MAX_FEE_RATE = 400;
 // A fee rate the caller chose, in whole sats per virtual byte within what a
@@ -664,6 +695,12 @@ function directFundingStatus(request, receipts, channels) {
     txids: [],
   };
 }
+/** How an invoice of the engine's stands. One that waits is over when its time is. */
+function invoiceStatus({ status, createdAt, expiry }, now) {
+  const stated = activityStatus(status);
+  const expiresAt = expiry != null ? asTime(createdAt) + Number(expiry) * 1000 : 0;
+  return stated === "pending" && expiresAt && expiresAt <= now ? "expired" : stated;
+}
 export function mergeActivity(
   {
     payments = [],
@@ -736,11 +773,7 @@ export function mergeActivity(
     if (!i.paymentHash) continue;
     const id = `payment:${i.paymentHash}`;
     const receiveRequest = legacyReceiveRequest(i);
-    let status = activityStatus(i.status);
-    const expiresAt =
-      i.expiry != null ? asTime(i.createdAt) + Number(i.expiry) * 1000 : 0;
-    if (status === "pending" && expiresAt && expiresAt <= now)
-      status = "expired";
+    const status = invoiceStatus(i, now);
     if (rows.has(id)) {
       const existing = rows.get(id);
       if (existing.kind === "received") {
@@ -1016,6 +1049,9 @@ const overturns = (row) =>
   row.status !== "completed" &&
   (droppedChannelSend(row) || row.asset?.lost === true || (!!row.conversion && row.status !== "uncertain"));
 
+/** A request whose units have not come yet, where the engine alone had called it paid. */
+const isUncounted = (row, previous) => row.kind === "request" && unitsKnown(row) && previous.asset?.units === null;
+
 /**
  * Fold one read into what the wallet already knew. `known` is the wallet's
  * ledger of completed rows by id; `read` is this snapshot's rows. A read row
@@ -1036,7 +1072,7 @@ function restoreActivity(known, read) {
     // Drain progress comes from the durable coordinator, including a shallow
     // reorg or completed cancellation. Its current settlement state wins.
     // So does a dropped composite: only its record's stage completed it.
-    if (previous && row.status !== "completed" && !row.drain && !overturns(row))
+    if (previous && row.status !== "completed" && !row.drain && !overturns(row) && !isUncounted(row, previous))
       return { ...previous };
     return keepKnown(row, previous);
   });
@@ -1426,8 +1462,98 @@ const switchTarget = (to) => {
   requires(to === null || unit, "Choose bitcoin or an asset to switch to.", "INVALID_PARAMS");
   return unit?.assetId ?? null;
 };
-/** The module's own word that it knows no switch by that ID. A 404 of the engine says nothing about one. */
-const unknownSwitch = (error) => error?.refused === true && error.code === "NOT_FOUND";
+/** The module's own word that it knows no such switch or payment. A 404 of the engine says nothing about one. */
+const unknownToModule = (error) => error?.refused === true && error.code === "NOT_FOUND";
+// The codes of requests that are whole and name another way to pay than an invoice.
+const OTHER_WAYS = new Set(["LNURL_UNSUPPORTED", "LIGHTNING_ADDRESS_UNSUPPORTED", "SILENT_PAYMENT_UNSUPPORTED", "BOLT12_REQUEST_UNSUPPORTED"]);
+/**
+ * A wallet that can hold assets pays invoices only, in either unit: an address
+ * or an offer takes a channel it must not have. The text alone says so.
+ */
+const requireInvoice = (parsed) => {
+  const { kind, code } = parsed.lightning ?? parsed;
+  // A link can have an invoice in it that is left out here, as one for a part of a sat is.
+  const leftOut = parsed.warnings?.some((warning) => warning.code === "LN_PAYLOAD_UNPARSEABLE");
+  requires(!OTHER_WAYS.has(code) && kind !== "bolt12" && kind !== "onchain",
+    assetMessage(leftOut ? "PAYMENT_UNSUPPORTED link" : "PAYMENT_UNSUPPORTED"), "PAYMENT_UNSUPPORTED");
+};
+/** Whether a payment in units can still end, or end another way. */
+const isOpen = (phase) => ["pending", "uncertain"].includes(paymentStatus(phase));
+const unitsKnown = (row) => !!row?.asset?.unit?.assetId && row.asset.units !== null;
+/** Whether the engine knows more of a payment than the row that the module named last. */
+const isBehind = (phase, engine) =>
+  isOpen(phase) ? engine !== "pending" : phase === "failed" ? engine !== "failed" : phase === "expired" && engine === "completed";
+/** The module's newest row of each payment, by its hash. It names what began last first, whatever the clock said. */
+const newestRows = (rows) => {
+  const newest = new Map();
+  for (const row of rows) if (row?.paymentHash && !newest.has(row.paymentHash)) newest.set(row.paymentHash, row);
+  return newest;
+};
+/** Refuses while the engine's record of a payment says that it is out or has arrived. */
+const requireUnpaid = (prior, code = "ALREADY_SUBMITTED") =>
+  requires(!prior || activityStatus(prior.status) === "failed",
+    "This payment was already submitted. Check Activity before sending again.", code);
+const requireNoSwitch = (running) => requires(!running, assetMessage("SWITCH_IN_PROGRESS"), "SWITCH_IN_PROGRESS");
+const IN_BITCOIN = "This wallet holds bitcoin now. Enter the amount in sats.";
+const IN_UNITS = "This wallet holds an asset. Enter the amount in its units.";
+/** What a wallet with assets has on chain. Once it has its one channel, nothing of that moves into it, as it would in a plain wallet. */
+const onChainNote = (sats, channel = true) =>
+  `${formatSats(sats)} sats are on chain${channel ? ", not in your channel. You cannot pay with them" : ""}.`;
+const NOT_OFFLINE = "This wallet does not support offline receiving.";
+/** Emptying a wallet to an address takes ways that one with assets must not go. `unit` is what it holds. */
+const noDrain = (unit) => new WalletError(
+  unit ? "Switch this wallet to bitcoin first." : "The money in this wallet is taken out on your Umbrel's own page.",
+  "DRAIN_UNAVAILABLE",
+);
+/**
+ * Refuses an amount that does not fit an invoice which is paid in units. `fixed`
+ * is what the invoice itself asks for in sats, or null.
+ */
+function checkUnits({ parsed, fixed, typed, units, max }) {
+  if (fixed !== null) {
+    requires(parsed.amountSats == null || parsed.amountSats === fixed, "The invoice amount and request disagree.", "AMOUNT_CONFLICT");
+    requires(typed === null || typed === fixed, "The entered amount differs from the payment request.", "AMOUNT_CONFLICT");
+    requires(units === null, "This payment request fixes its amount. Send that amount instead.", "AMOUNT_CONFLICT");
+    return;
+  }
+  // Units are priced for the invoice alone. Only bitcoin pays exactly the
+  // amount that stands beside one.
+  requires(parsed.amountSats == null,
+    "This request names its amount beside its invoice, and this wallet cannot pay that. Ask for an invoice with the amount in it.",
+    "PAYMENT_UNSUPPORTED");
+  requires(typed === null, IN_UNITS, "INVALID_AMOUNT");
+  requires(!max, "Enter an amount. This wallet cannot send everything while it holds an asset.", "AMOUNT_REQUIRED");
+  requires(units !== null, assetMessage("AMOUNT_REQUIRED"), "AMOUNT_REQUIRED");
+}
+function checkRequestUnits(typed, units) {
+  requires(typed === null, IN_UNITS, "INVALID_AMOUNT");
+  requires(units !== null, "Enter an amount for this payment request.", "AMOUNT_REQUIRED");
+}
+// What `send` says of a payment in units, by its status.
+const SENT = {
+  completed: "Payment sent.",
+  pending: "Payment submitted. Follow its progress in Activity.",
+  failed: "The payment did not go through. Nothing was sent.",
+  uncertain: "The payment result is unknown. Check Activity before sending again.",
+};
+/** What a payment takes, as far as its review says. */
+const costOf = ({ unit, units, feeUnits, amountSats }) => ({ unit, units, feeUnits, sats: amountSats });
+/** What `send` answers for a review in units, by how its payment stands and what that takes. */
+const sentUnits = ({ id, paymentHash }, status, { unit, units, feeUnits, sats }) => ({
+  id, status, amountSats: sats, feeSats: 0, feeKnown: false, feeEstimated: false, paymentHash,
+  asset: { unit: clone(unit), units, feeUnits }, message: SENT[status],
+});
+/** What `getReceiveStatus` answers for a request in units, by its phase and the units that came. */
+function requestStatus({ paymentHash, unit, amountSats }, { phase, units }) {
+  const [paid, lost] = [phase === "paid", phase === "lost"];
+  const receivedSats = paid ? integerField(amountSats, "request amount") : 0;
+  return {
+    phase: paid ? "completed" : lost ? "failed" : "waiting",
+    receivedSats, confirmedSats: receivedSats, pendingSats: 0, method: "lightning", paymentHash,
+    ...(paid || lost ? { activityId: `payment:${paymentHash}`, asset: { unit, units, ...(lost ? { lost } : {}) } } : {}),
+    txids: [],
+  };
+}
 const knownRefusal = (error) =>
   error instanceof WalletError &&
   ([401, 403, 404].includes(error.status) ||
@@ -1456,6 +1582,13 @@ export class WalletClient {
     this._switches = new Map();
     // Wallets with the start of a switch on its way.
     this._switchStarts = new Set();
+    // The payments in units started here, by wallet and payment hash: the
+    // review, and how the payment last stood.
+    this._assetSends = new Map();
+    // By wallet, the asset module's newest row of each payment hash, and the
+    // hashes it has none for. Its reads are counted, since they can overlap.
+    this._assetRows = new Map();
+    this._assetReads = 0;
     this._paymentLocks = new Set();
     // Direct-funding envelopes a recipient refused before anything was spent.
     // The next review of the same request pays the address instead.
@@ -1515,6 +1648,8 @@ export class WalletClient {
   async _resetLedger(walletId) {
     const ledger = new Map();
     this._switches.delete(walletId);
+    this._assetRows.delete(walletId);
+    for (const [key, sent] of this._assetSends) if (sent.walletId === walletId) this._assetSends.delete(key);
     this._ledgers.set(walletId, ledger);
     this._ledgerLoads.set(walletId, Promise.resolve(ledger));
     await this._saveLedger(walletId, []);
@@ -1607,11 +1742,11 @@ export class WalletClient {
     const controller = readOnly ? new AbortController() : null;
     // JIT quotes have their own 15-second peer reply window. Leave room for
     // that typed result to return through the host instead of aborting first.
-    // The same peer prices a switch.
+    // The same peer prices what the asset module does.
     const timeoutMs =
       (method === "GET" &&
         /^\/wallets\/[^/]+\/api\/jit\/quote(?:\?|$)/.test(path)) ||
-      path.endsWith("/api/x/assets/switch/quote")
+      (method === "POST" && /\/api\/x\/assets\/((switch|send|receive)\/quote|receive)$/.test(path))
         ? 25000
         : 15000;
     if (controller) timeout = setTimeout(() => controller.abort(), timeoutMs);
@@ -2046,7 +2181,7 @@ export class WalletClient {
       );
     } catch ({ code, status, refusal }) {
       const retryAt = refusal?.details?.retryAt;
-      throw Object.assign(new WalletError(assetMessage(code), code, status), {
+      throw Object.assign(new WalletError(refusalMessage(code, refusal?.details, this._now()), code, status), {
         ...(refusal ? { refused: true } : {}),
         ...(Number.isSafeInteger(retryAt) ? { retryAt } : {}),
       });
@@ -2054,14 +2189,16 @@ export class WalletClient {
   }
   /**
    * Starts a snapshot's reads of the asset module, once the wallet's record
-   * names one: the state, the history, and the switch under way by its ID.
+   * names one: the state, the history, the switch under way by its ID, older
+   * pages of the history for what `engine` lists, and the payments made here.
    * None of them rejects: each answers with a value or an error.
    */
-  _askAssets(record) {
+  _askAssets(record, engine) {
     const { walletId } = this.connection;
-    const ask = (read) =>
+    const read = ++this._assetReads;
+    const ask = (call) =>
       record
-        .then((rec) => (rec.assets === true ? read() : null))
+        .then((rec) => (rec.assets === true ? call() : null))
         .then((value) => ({ value }), (error) => ({ error }));
     const state = ask(() => this._asset("/state", { walletId }));
     const underWay = async () => {
@@ -2071,7 +2208,101 @@ export class WalletClient {
       const id = stated?.id ?? (last && isUnderWay(last) ? last.id : null);
       return id && this._findSwitch(walletId, id);
     };
-    return [state, ask(() => this._asset("/history", { walletId })), ask(underWay)];
+    const history = ask(async () => this._rememberRows(walletId, read, await this._asset("/history", { walletId })));
+    const older = async () => this._readOn(walletId, read, (await history).value, await engine);
+    const sends = () => Promise.all(this._sentFrom(walletId).filter(({ phase }) => isOpen(phase)).map((sent) => {
+      sent.old = true;
+      return this._findPayment(sent);
+    }));
+    return [state, history, ask(underWay), ask(older), ask(sends)];
+  }
+  _rowsKnown(walletId) {
+    if (!this._assetRows.has(walletId))
+      this._assetRows.set(walletId, { rows: new Map(), missing: new Map(), absent: new Set(), search: null });
+    return this._assetRows.get(walletId);
+  }
+  /**
+   * Keeps what the module's history says of payments, for the reads that leave
+   * them out. Of several tries of a payment the last read that names one tells,
+   * and there the first page.
+   */
+  _rememberRows(walletId, read, history) {
+    const { rows } = this._rowsKnown(walletId);
+    for (const [paymentHash, row] of newestRows(listOf(history, "rows")))
+      if (!(rows.get(paymentHash)?.read >= read)) rows.set(paymentHash, { ...row, read });
+    return history;
+  }
+  /**
+   * Reads on in the module's history while the engine lists an asset payment
+   * whose units nobody here knows, or an old request that may be one: the first
+   * page has the newest rows alone. What was read stays known when a later page
+   * fails, and what no page names is not searched for again.
+   */
+  async _readOn(walletId, read, first, { payments, invoices, ledger, savedRequests }) {
+    if (!first) return;
+    const known = this._rowsKnown(walletId);
+    const rows = listOf(first, "rows");
+    const fresh = newestRows(rows);
+    const named = known.rows;
+    const missing = (known.missing = new Map());
+    // The engine marks an invoice only once units have paid it. A request that is saved is in bitcoin.
+    const saved = new Set(listOf(savedRequests, "requests").map((request) => request?.paymentHash));
+    const mayBeInUnits = ({ paymentHash, status, createdAt }) => typeof first.next === "string" && !saved.has(paymentHash) &&
+      activityStatus(status) !== "completed" && asTime(createdAt) <= rows[rows.length - 1]?.at;
+    const listed = [
+      // No payment in bitcoin begins before the tries in units have failed.
+      ...payments.filter(({ auxiliary, paymentHash }) => auxiliary === true || named.has(paymentHash))
+        .map(({ auxiliary, paymentHash, status }) => [paymentHash, auxiliary === true ? activityStatus(status) : "failed"]),
+      ...invoices.filter((invoice) => invoice.auxiliary === true || named.has(invoice.paymentHash) || mayBeInUnits(invoice))
+        .map((invoice) => [invoice.paymentHash, invoiceStatus(invoice, this._now())]),
+    ];
+    // One that began after a refresh had asked for the first page was on none of its pages.
+    for (const paymentHash of fresh.keys()) known.absent.delete(paymentHash);
+    for (const [paymentHash, engine] of listed) {
+      if (fresh.has(paymentHash) || known.absent.has(paymentHash)) continue;
+      if (unitsKnown(ledger.get(`payment:${paymentHash}`))) continue;
+      if (!named.has(paymentHash) || isBehind(named.get(paymentHash).phase, engine)) missing.set(paymentHash, engine);
+    }
+    if (!missing.size) return;
+    known.search ??= this._searchRows(walletId, read, first.next, missing).finally(() => { known.search = null; });
+    await known.search;
+  }
+  async _searchRows(walletId, read, next, missing) {
+    const asked = new Set();
+    while (missing.size && typeof next === "string" && !asked.has(next) && asked.size < HISTORY_PAGES) {
+      asked.add(next);
+      const page = this._rememberRows(walletId, read, await this._asset(`/history?before=${encodeURIComponent(next)}&limit=100`, { walletId }));
+      // A try that failed is not the payment that is out or has arrived.
+      for (const row of listOf(page, "rows"))
+        if (row?.phase !== "failed" || missing.get(row.paymentHash) === "failed") missing.delete(row?.paymentHash);
+      next = page?.next;
+    }
+    for (const paymentHash of missing.keys()) this._rowsKnown(walletId).absent.add(paymentHash);
+  }
+  /**
+   * The module's history as a snapshot shows it, read from `asked` on. Where it
+   * says less, it is what this client knows: how the payments sent from here
+   * stand, and the rows read before of payments the engine lists.
+   */
+  _assetHistory(walletId, history, asked, listed) {
+    const rows = listOf(history, "rows");
+    const newest = newestRows(rows);
+    const { rows: known } = this._rowsKnown(walletId);
+    const shown = new Map(newest);
+    for (const { paymentHash } of listed)
+      if (!newest.has(paymentHash) && known.has(paymentHash)) shown.set(paymentHash, { ...known.get(paymentHash), old: true });
+    for (const sent of this._sentFrom(walletId)) {
+      const { id, paymentHash } = sent.review;
+      const own = rows.find((row) => row?.quoteId === id);
+      const said = readPayment(own ?? newest.get(paymentHash), paymentHash);
+      if (said) this._hearPayment(sent, said, asked);
+      // Of an invoice that was tried again, a failed try is not the last word.
+      const last = shown.get(paymentHash);
+      const { phase, cost } = sent;
+      if (phase && !(phase === "failed" && last && last.quoteId !== id))
+        shown.set(paymentHash, { ...(own ?? sentRow(sent)), ...cost, phase, old: !own && (sent.old || phase === "failed") });
+    }
+    return [...shown.values(), ...rows.filter((row) => !row?.paymentHash)];
   }
   /** What the module says of one switch. An answer about another one is none. */
   async _askSwitch(walletId, id, path = `/switch/status?id=${id}`, options = {}) {
@@ -2092,7 +2323,7 @@ export class WalletClient {
       return this._knownSwitch(walletId, id) ? this._hearSwitch(walletId, conversion) : conversion;
     } catch (error) {
       const known = this._knownSwitch(walletId, id);
-      if (!unknownSwitch(error) || !known?.mayStartUntil) throw error;
+      if (!unknownToModule(error) || !known?.mayStartUntil) throw error;
       if (known.conversion.phase === "uncertain" && this._now() >= known.mayStartUntil)
         known.conversion = readConversion({ ...known.conversion, phase: "returned", reason: "QUOTE_EXPIRED" });
       return clone(known.conversion);
@@ -2101,6 +2332,30 @@ export class WalletClient {
   _knownSwitch(walletId, id) {
     const known = this._switches.get(walletId);
     return known?.conversion.id === id ? known : undefined;
+  }
+  /** Whether a switch known here is under way, or may be. One by the ID `but` does not count. */
+  async _switchRuns(walletId, but) {
+    const last = this._switches.get(walletId)?.conversion;
+    if (!last || last.id === but || !isUnderWay(last)) return false;
+    return isUnderWay(await this._findSwitch(walletId, last.id).catch(() => last));
+  }
+  /**
+   * What a wallet that can hold assets holds now: an asset, or null for
+   * bitcoin. An amount in the wrong unit is worse than none, so it refuses while
+   * a switch is under way or may be, and while the wallet cannot say.
+   */
+  async _unitNow() {
+    const epoch = this._epoch;
+    const { walletId } = this.connection;
+    requireNoSwitch(this._switchStarts.has(walletId));
+    const state = this._asset("/state", { walletId }).then(readState, ({ code }) => ({ code }));
+    const [{ error, ...read }] = await answersWithin([state], ASSET_WAIT_MS);
+    this._assertEpoch(epoch);
+    requireNoSwitch((read.conversion && isUnderWay(read.conversion)) || (await this._switchRuns(walletId)) || this._switchStarts.has(walletId));
+    this._assertEpoch(epoch);
+    const untold = read.unit === undefined ? read.code ?? error.code : read.conversion === undefined ? "INVALID_RESPONSE" : null;
+    requires(!untold, assetMessage(untold), untold);
+    return fillAsset(read.unit, this._knownAssets.get(read.unit?.assetId));
   }
   /** Remembers what the module says of a switch, and answers it with what was known of it before. */
   _hearSwitch(walletId, said) {
@@ -2176,7 +2431,9 @@ export class WalletClient {
     const epoch = this._epoch;
     const walletId = this.connection.walletId;
     const record = this._record();
-    const assetReads = this._askAssets(record);
+    const asked = this._now();
+    let engineRead;
+    const assetReads = this._askAssets(record, new Promise((resolve) => { engineRead = resolve; }));
     const switchBefore = this._switches.get(walletId)?.conversion.id;
     const [
       ledger,
@@ -2275,6 +2532,7 @@ export class WalletClient {
     const channelSends = !this.embedded ? hostSends : config?.channelSendAvailable === true
       ? await this._get("/channel-send/list").catch(() => [])
       : [];
+    engineRead({ payments, invoices, ledger, savedRequests });
     const [assetState, assetHistory, assetSwitch] =
       rec.assets === true ? await answersWithin(assetReads, ASSET_WAIT_MS) : [];
     this._assertEpoch(epoch);
@@ -2341,14 +2599,16 @@ export class WalletClient {
     const notes = [];
     if (rec.lfbw.setup !== "ready")
       notes.push("Wallet setup is not finished. Check Settings.");
-    if (status.unconfirmed > 0)
+    const apart = rec.assets === true ? status.unconfirmed + status.confirmedOnchain : 0;
+    if (apart > 0) notes.push(onChainNote(apart, !channels.every(isClosed)));
+    else if (status.unconfirmed > 0)
       notes.push(
         `${formatSats(status.unconfirmed)} sats arriving. Available after confirmation.`,
       );
     // Confirmed on-chain funds say what the wallet is doing with them, from its
     // last channelize decision, so a refused or waiting move is never dressed
     // up as progress.
-    const moving = channelizeNote(status, this._now());
+    const moving = apart > 0 ? null : channelizeNote(status, this._now());
     if (moving) notes.push(moving);
     if (openingSats + splicingSats > 0)
       notes.push(
@@ -2468,7 +2728,7 @@ export class WalletClient {
               .map((row) => row.txid)
               .filter(Boolean),
           ],
-          assetHistory: assetHistory?.value,
+          assetHistory: assets ? this._assetHistory(walletId, assetHistory.value, asked, [...payments, ...invoices]) : [],
         },
         this._now(),
       ).filter((row) => !row.txid || !journalTxids.has(row.txid)),
@@ -2533,6 +2793,19 @@ export class WalletClient {
               (row.paymentHash && other.paymentHash === row.paymentHash)),
         ),
     );
+    if (assets) {
+      const { missing, absent } = this._rowsKnown(walletId);
+      // While an asset is held nothing is asked for in bitcoin. A request that was made since the
+      // history was read is not in it, and its time is in whole seconds.
+      const readUpTo = listOf(assetHistory.value, "rows")[0]?.at ?? 0;
+      const untold = ({ paymentHash, timestamp }) =>
+        (assets.unit && timestamp > readUpTo - 1000) || (missing.has(paymentHash) && !absent.has(paymentHash));
+      for (const row of activity) {
+        // Only the module's history can say which unit a request is in.
+        if (row.kind === "request" && row.receiveRequest?.legacy && !row.asset && untold(row)) row.asset = readAssetPart();
+        if (row.asset && row.receiveRequest) row.receiveRequest = requestInUnits(row);
+      }
+    }
     const knownReferences = new Set(activity.map((row) => row.reference));
     const knownIds = new Set(activity.map((row) => row.id));
     const local = this._localActivity
@@ -2675,6 +2948,7 @@ export class WalletClient {
     const epoch = this._epoch;
     const [rec, config] = await Promise.all([this._record(), this.getConfig()]);
     this._assertEpoch(epoch);
+    if (rec.assets === true) throw noDrain(await this._unitNow());
     requires(config.drainAvailable === true, "This wallet version does not support emptying to an address.", "DRAIN_UNAVAILABLE");
     const parsed = parsePayment(address, { network: rec.network, now: this._now() });
     requires(parsed.kind === "onchain", parsed.message || "Enter a Bitcoin address.", parsed.code || "INVALID_REQUEST");
@@ -2768,21 +3042,28 @@ export class WalletClient {
    * fails for any other reason refuses too: the answer is not known.
    */
   async _checkLightningPaymentHash(paymentHash, code = "ALREADY_SUBMITTED") {
-    const prior = await this._get(`/payment?paymentHash=${encodeURIComponent(paymentHash)}`).catch((error) => {
+    const prior = await this._priorPayment(paymentHash);
+    requireUnpaid(prior, code);
+    return prior;
+  }
+  /** The engine's own record of a payment by its hash, in either unit, or null. */
+  _priorPayment(paymentHash) {
+    return this._get(`/payment?paymentHash=${encodeURIComponent(paymentHash)}`).catch((error) => {
       if (error?.code !== "NOT_FOUND") throw error;
       return null;
     });
-    requires(!prior || activityStatus(prior.status) === "failed",
-      "This payment was already submitted. Check Activity before sending again.", code);
-    return prior;
   }
-  async _prepareSend({ request, amountSats, max = false, feeRate } = {}, holdReview) {
+  async _prepareSend({ request, amountSats, amountUnits, max = false, feeRate } = {}, holdReview) {
     const epoch = this._epoch;
     const rec = await this._record();
+    const assets = rec.assets === true;
+    // Another wallet may have been chosen meanwhile, and is not reviewed in place of this one.
+    if (assets) this._assertEpoch(epoch);
     const parsed = parsePayment(request, {
       network: rec.network,
       now: this._now(),
     });
+    if (assets) requireInvoice(parsed);
     requires(
       parsed.kind !== "invalid" && parsed.kind !== "empty",
       parsed.message || "Paste a payment request or Bitcoin address.",
@@ -2796,6 +3077,8 @@ export class WalletClient {
       "OFFER_NOT_QUOTABLE",
     );
     const typed = amountOptional(amountSats);
+    const units = unitsOptional(amountUnits);
+    requires(units === null || assets, assetMessage("ASSETS_UNAVAILABLE"), "ASSETS_UNAVAILABLE");
     let amount = parsed.amountSats ?? target.amountSats ?? typed;
     requires(!max || (parsed.amountSats == null && target.amountSats == null),
       "This payment request fixes its amount. Send that amount instead.", "MAX_FIXED_AMOUNT");
@@ -2805,12 +3088,18 @@ export class WalletClient {
     // the caller's mistake, not the engine's answer. Only a payment to a
     // Bitcoin address is priced by it; the other routes price themselves.
     const chosen = feeRateOptional(feeRate);
+    if (assets) {
+      const unit = await this._unitNow();
+      if (unit) return this._reviewUnits({ epoch, unit, parsed, target, typed, units, max });
+      requires(units === null, IN_BITCOIN, "INVALID_AMOUNT");
+    }
     // A request from another Beignet wallet may carry a direct-funding
     // envelope: one of this wallet's confirmed coins becomes the recipient's
     // channel funding directly, in one transaction. It takes a whole confirmed
     // coin covering the amount and the fee ceiling; a lightning-first wallet
     // holds one only while confirmed funds sit outside its channel.
     const fundingCoin =
+      !assets &&
       parsed.kind === "onchain" &&
       parsed.funding &&
       amount != null &&
@@ -2882,21 +3171,18 @@ export class WalletClient {
         "The wallet could not verify this invoice.",
         "INVALID_RESPONSE",
       );
-      const lock = `${this.connection.walletId}:${paymentHash}`;
-      requires(
-        !this._paymentLocks.has(lock),
-        "This payment was already submitted. Check Activity before sending again.",
-        "ALREADY_SUBMITTED",
-      );
+      this._requireUnsent(`${this.connection.walletId}:${paymentHash}`);
       // What the channel can send, read before asking for a route: with no
       // room the router finds none, and the estimate's refusal used to hide
       // the reason. A channel whose primary is away sends nothing, and that is
       // not a low balance, so it is said first.
-      const [liquidity, peers, hostPrior] = await Promise.all([
+      // A host has other clients, and one may have paid this invoice. A wallet
+      // with assets may have paid it in units, before it switched.
+      const asksFirst = !this.embedded || assets;
+      const [liquidity, peers, paidBefore] = await Promise.all([
         this._get("/liquidity"),
         this._get("/peers"),
-        // A host has other clients, and one may have paid this invoice.
-        this.embedded ? undefined : this._checkLightningPaymentHash(paymentHash),
+        asksFirst ? this._checkLightningPaymentHash(paymentHash) : undefined,
       ]);
       const sendable = integerField(liquidity.maxSendableSats ?? liquidity.sendableSats, "available balance");
       const refuseShortfall = async (needed) => {
@@ -2909,7 +3195,8 @@ export class WalletClient {
             : "Your primary node needs to reconnect before this wallet can send over Lightning. It retries by itself, so try again in a minute.",
           "PRIMARY_DOWN",
         );
-        const arriving = await this._arrivingFunds(needed, rec);
+        // Nothing that arrives on chain enters the channel of a wallet with assets.
+        const arriving = assets ? null : await this._arrivingFunds(needed, rec);
         requires(
           false,
           arriving ||
@@ -2920,7 +3207,7 @@ export class WalletClient {
       if (max) {
         requirePrimary(rec, peers);
         requires(sendable > 0, "There is no available balance to send.", "INSUFFICIENT_FUNDS");
-        const prior = this.embedded ? await this._checkLightningPaymentHash(paymentHash) : hostPrior;
+        const prior = asksFirst ? paidBefore : await this._checkLightningPaymentHash(paymentHash);
         const priorBudget = payAllRecord(prior?.payAll);
         // Match the daemon's default cap: 1%, with a 50 sat floor. Leave at
         // least one displayed sat for the recipient when the balance is small.
@@ -3157,6 +3444,7 @@ export class WalletClient {
       path,
       body,
       paymentHash,
+      ...(assets ? { assets } : {}),
       // Only a rate the payer chose is held: a max sent at the default is
       // priced again at the engine's normal of the moment, as before.
       ...(rated && chosen != null ? { feeRate: chosen } : {}),
@@ -3216,7 +3504,208 @@ export class WalletClient {
       body: { quoteId: quote.quoteId },
     };
   }
+  /** Refuses an invoice that a payment from here is paying, has paid or may have paid, in either unit. */
+  _requireUnsent(key) {
+    const sent = this._assetSends.get(key);
+    requires(
+      !this._paymentLocks.has(key) && (!sent || sent.phase === "failed"),
+      "This payment was already submitted. Check Activity before sending again.",
+      "ALREADY_SUBMITTED",
+    );
+  }
+  /** The review of an invoice that is paid with the asset the wallet holds. */
+  async _reviewUnits({ epoch, unit, parsed, target, typed, units: typedUnits, max }) {
+    const { walletId } = this.connection;
+    const fixed = target.amountSats || null;
+    checkUnits({ parsed, fixed, typed, units: typedUnits, max });
+    const decoded = await this._post("/invoice/decode", { bolt11: target.invoice }, true);
+    this._assertEpoch(epoch);
+    const paymentHash = text(decoded.paymentHash).toLowerCase();
+    requires(HASH.test(paymentHash), "The wallet could not verify this invoice.", "INVALID_RESPONSE");
+    const key = `${walletId}:${paymentHash}`;
+    const sent = this._assetSends.get(key);
+    if (sent?.phase && isOpen(sent.phase)) await this._findPayment(sent);
+    this._requireUnsent(key);
+    const answer = await this._asset("/send/quote", {
+      body: { request: target.invoice, ...(typedUnits === null ? {} : { amountUnits: typedUnits }) }, readOnly: true, walletId,
+    }).catch((error) => {
+      if (fixed) error.message = invoiceMessage(error);
+      throw error;
+    });
+    this._assertEpoch(epoch);
+    // The module refuses what was paid in units, and says how that stands. The
+    // engine knows what was paid in bitcoin too, before a switch.
+    await this._checkLightningPaymentHash(paymentHash);
+    this._assertEpoch(epoch);
+    const quote = readPaymentQuote(answer, paymentHash, unit.assetId);
+    requires(quote && (fixed === null || quote.amountSats === fixed), assetMessage("INVALID_RESPONSE"), "INVALID_RESPONSE");
+    requires(quote.expiresAt > this._now(), assetMessage("QUOTE_EXPIRED"), "QUOTE_EXPIRED");
+    const { id, amountSats, units, feeUnits, totalUnits, carrierSats, expiresAt } = quote;
+    const review = {
+      id,
+      destination: target.invoice,
+      description: text(decoded.description) || parsed.message || parsed.label || "",
+      amountSats,
+      feeSats: 0,
+      feeLabel: "Maximum fee",
+      totalSats: amountSats,
+      unit, units, feeUnits, totalUnits, carrierSats,
+      route: "lightning",
+      paymentHash,
+      expiresAt,
+      warnings: (parsed.warnings || []).map((w) => w.message),
+    };
+    this._sendReviews.set(id, { review: clone(review), walletId });
+    return review;
+  }
+  /**
+   * Pays a review in units, once. An error says that nothing was paid. Whatever
+   * was paid, or may have been, is answered, as `uncertain` where nobody can
+   * tell yet. A review that was sent before is answered with its payment.
+   */
+  async _sendUnits(review) {
+    const { walletId } = this.connection;
+    const key = `${walletId}:${review.paymentHash}`;
+    const before = this._assetSends.get(key);
+    if (before?.review.id === review.id) {
+      if (before.call) return before.call;
+      if (isOpen(before.phase)) await this._findPayment(before);
+      return this._sentResult(before);
+    }
+    const held = this._sendReviews.get(review.id);
+    if (!held) return this._sentBefore(review);
+    requires(JSON.stringify(review) === JSON.stringify(held.review), "The payment changed. Review it again before sending.", "REVIEW_CHANGED");
+    requires(held.review.expiresAt > this._now(), "This fee quote expired. Review the payment again.", "QUOTE_EXPIRED");
+    this._requireUnsent(key);
+    const sent = this._trackPayment(walletId, held.review);
+    sent.call = this._startPayment(sent)
+      .catch((error) => {
+        if (this._assetSends.get(key) === sent) this._assetSends.delete(key);
+        throw error;
+      })
+      .finally(() => { sent.call = null; });
+    return sent.call;
+  }
+  /**
+   * Remembers a payment that is sent from here. `phase` is null until something
+   * is known of it, `told` says that the module has named this very quote, and
+   * `old` that the last refresh was not told of one that is open.
+   */
+  _trackPayment(walletId, review) {
+    const sent = { walletId, review: clone(review), at: this._now(), phase: null, told: false, old: true, cost: costOf(review), call: null };
+    this._assetSends.set(`${walletId}:${review.paymentHash}`, sent);
+    return sent;
+  }
+  _sentFrom(walletId) {
+    return [...this._assetSends.values()].filter((sent) => sent.walletId === walletId);
+  }
+  /** The one request that starts a payment. It rejects only when nothing was paid. */
+  async _startPayment(sent) {
+    const epoch = this._epoch;
+    const { walletId, review: { id, paymentHash, totalUnits, unit } } = sent;
+    const [prior, holds] = await Promise.all([this._priorPayment(paymentHash), this._unitNow()]);
+    this._assertEpoch(epoch);
+    requireNoSwitch(this._switchStarts.has(walletId));
+    requires(holds?.assetId === unit.assetId, "The wallet holds another unit now. Review this payment again.", "INVALID_REVIEW");
+    // The module itself refuses what was paid in units, and says how it stands.
+    if (prior?.auxiliary !== true) requireUnpaid(prior);
+    this._sendReviews.delete(id);
+    try {
+      // Not every transport carries a header. The module takes the ID from the
+      // body as well, and starts a quote once.
+      const said = readPayment(await this._asset("/send", {
+        body: { quoteId: id, maxUnits: totalUnits }, headers: { "X-Idempotency-Key": id }, walletId,
+      }), paymentHash);
+      requires(said?.quoteId === id, assetMessage("INVALID_RESPONSE"), "INVALID_RESPONSE");
+      this._hearPayment(sent, said);
+    } catch (problem) {
+      const said = await this._findPayment(sent);
+      const started = said?.quoteId === id && said.phase !== "failed";
+      if (!started && (problem.refused || knownRefusal(problem))) throw problem;
+      sent.phase ??= "uncertain";
+    }
+    return this._sentResult(sent);
+  }
+  /**
+   * Asks the module how the newest payment of an invoice stands. Null when it
+   * knows none, or when it cannot be asked: then nothing changes.
+   */
+  async _findPayment(sent) {
+    const { told, walletId, review: { id, paymentHash } } = sent;
+    const asked = this._now();
+    let said = null;
+    try {
+      said = readPayment(await this._asset(`/send?paymentHash=${paymentHash}`, { walletId }), paymentHash);
+      if (!said) return null;
+    } catch (error) {
+      if (!unknownToModule(error)) return null;
+    }
+    this._hearPayment(sent, said, asked);
+    // No other try begins before the ones before it have failed.
+    if (told && said && said.quoteId !== id && isOpen(sent.phase)) sent.phase = "failed";
+    return said;
+  }
+  /**
+   * Takes in what was read from `asked` on of the newest payment of an invoice,
+   * null for none. Another try of it can be an older one, so it counts only
+   * where it has paid the invoice, or while nothing is known of this one. One
+   * that is not known may still start until its quote has run out.
+   */
+  _hearPayment(sent, said, asked) {
+    // Answers can overtake each other: an invoice that has been paid stays so.
+    if (sent.phase === "paid" || (sent.told && !isOpen(sent.phase))) return;
+    const own = said?.quoteId === sent.review.id;
+    if (own || said?.phase === "paid" || (!sent.told && said && said.phase !== "failed")) {
+      const { phase, cost } = said;
+      if (own) sent.told = true;
+      Object.assign(sent, { phase, old: false });
+      if (cost) sent.cost = { ...cost, unit: fillAsset(cost.unit, sent.review.unit) };
+    } else if (!sent.told) {
+      const over = asked >= sent.review.expiresAt + START_MARGIN_MS;
+      if (over || sent.phase) Object.assign(sent, { phase: over ? "failed" : "uncertain", old: true, cost: costOf(sent.review) });
+    }
+  }
+  /**
+   * A review that is not held here, as after a restart: how the payment of its
+   * invoice stands, if this review made it.
+   */
+  async _sentBefore(review) {
+    const again = new WalletError("Review this payment again before sending.", "INVALID_REVIEW");
+    if (typeof review.id !== "string" || !HASH.test(review.paymentHash) || !readAsset(review.unit)) throw again;
+    const epoch = this._epoch;
+    const { walletId } = this.connection;
+    // The wallet's record says whether there is anybody to ask. One that cannot be read says nothing of the payment.
+    const readable = await this._requireAssets().then(() => true, (error) => {
+      if (error.status === 404 || ["ASSETS_UNAVAILABLE", "NOT_LFBW", "NO_WALLET"].includes(error.code)) throw error;
+    });
+    const said = readable && await this._asset(`/send?paymentHash=${review.paymentHash}`, { walletId })
+      .then((answer) => readPayment(answer, review.paymentHash), (error) => {
+        if (unknownToModule(error)) throw again;
+      });
+    this._assertEpoch(epoch);
+    // Another review of this invoice may have gone out since.
+    const key = `${walletId}:${review.paymentHash}`;
+    const known = this._assetSends.get(key);
+    if (known?.review.id !== review.id) this._requireUnsent(key);
+    if (!said) return this._sentResult({ walletId, review, phase: "uncertain", cost: costOf(review) });
+    if (said.quoteId !== review.id) throw said.phase === "failed" ? again : new WalletError(refusalMessage("ALREADY_PAID", said), "ALREADY_PAID");
+    const sent = known?.review.id === review.id ? known : this._trackPayment(walletId, review);
+    this._hearPayment(sent, said);
+    return this._sentResult(sent);
+  }
+  async _sentResult(sent) {
+    const { walletId, review, phase, cost } = sent;
+    const status = paymentStatus(phase);
+    if (status === "completed") {
+      const rows = new Map();
+      mergeAssetHistory(rows, [sentRow(sent)]);
+      await this._ledgerFor(walletId);
+      await this._commitLedger(walletId, [...rows.values()]);
+    }
+    return sentUnits(review, status, nameAsset(cost, this._knownAssets));
+  }
   async send(review) {
+    if (review?.unit) return this._sendUnits(review);
     const epoch = this._epoch;
     const held = this._sendReviews.get(review?.id);
     requires(
@@ -3234,23 +3723,21 @@ export class WalletClient {
       "This fee quote expired. Review the payment again.",
       "QUOTE_EXPIRED",
     );
+    // The wallet may have switched since the review, or be about to.
+    if (held.assets)
+      requires(!(await this._unitNow()), "The wallet holds another unit now. Review this payment again.", "INVALID_REVIEW");
     // Another client may have paid the invoice since the review. Read before
     // the locks, so nothing is awaited between checking them and taking them.
     // An engine on this device has this client alone, and is asked only before
-    // a funding. That is refused as DUPLICATE_PAYMENT, since ALREADY_SUBMITTED
-    // tells the caller a submission of its own may be out, and this one never
-    // went out.
+    // a funding, and where the invoice may have been paid in units. A funding is
+    // refused as DUPLICATE_PAYMENT, since ALREADY_SUBMITTED tells the caller a
+    // submission of its own may be out, and this one never went out.
     const funding = held.path === "/direct-funding/send";
-    if (held.paymentHash && (funding || !this.embedded)) {
+    if (held.paymentHash && (funding || !this.embedded || held.assets)) {
       await this._checkLightningPaymentHash(held.paymentHash, funding ? "DUPLICATE_PAYMENT" : "ALREADY_SUBMITTED");
       this._assertEpoch(epoch);
     }
-    if (held.paymentHash)
-      requires(
-        !this._paymentLocks.has(`${held.walletId}:${held.paymentHash}`),
-        "This payment was already submitted. Check Activity before sending again.",
-        "ALREADY_SUBMITTED",
-      );
+    if (held.paymentHash) this._requireUnsent(`${held.walletId}:${held.paymentHash}`);
     if (held.envelope)
       requires(
         !this._paymentLocks.has(`${held.walletId}:df:${held.envelope}`),
@@ -3510,7 +3997,79 @@ export class WalletClient {
       await this._commitLedger(held.walletId, [saved]);
     }
   }
-  async quoteReceive({ amountSats, description, mode, requestId, peer } = {}) {
+  /** The price of a request for exactly these units of the asset the wallet holds. */
+  async _quoteUnits({ epoch, rec, unit, units, typed, description }) {
+    const { walletId } = this.connection;
+    checkRequestUnits(typed, units);
+    const answer = await this._asset("/receive/quote", { body: { assetId: unit.assetId, amountUnits: units }, readOnly: true, walletId });
+    this._assertEpoch(epoch);
+    const read = readRequestQuote(answer, unit.assetId, units);
+    requires(read, assetMessage("INVALID_RESPONSE"), "INVALID_RESPONSE");
+    requires(read.expiresAt > this._now(), assetMessage("QUOTE_EXPIRED"), "QUOTE_EXPIRED");
+    const { id, amountSats, openingFeeUnits, netUnits } = read;
+    const quote = {
+      id,
+      amountSats,
+      description,
+      feeSats: 0,
+      netSats: amountSats,
+      unit, units, openingFeeUnits, netUnits,
+      // The invoice ends with the price, so it is made while most of that is left.
+      expiresAt: Math.min(this._now() + 60000, read.expiresAt),
+      warnings: [],
+    };
+    this._receiveQuotes.set(id, { quote: clone(quote), walletId, plan: "units", rec, assets: true });
+    return quote;
+  }
+  /**
+   * The invoice of a request in units, read here and by the engine before
+   * anyone sees it. The module answers a quote with the same invoice again, so
+   * one that got lost on the way is asked for again.
+   */
+  async _receiveUnits({ walletId, rec, quote }) {
+    const epoch = this._epoch;
+    const { id, amountSats, description, unit, units, openingFeeUnits } = quote;
+    const answer = await this._asset("/receive", {
+      body: { quoteId: id, description }, headers: { "X-Idempotency-Key": id }, readOnly: true, walletId,
+    });
+    this._assertEpoch(epoch);
+    const parsed = parsePayment(answer?.bolt11, { network: rec.network, now: 0 });
+    requires(parsed.kind === "bolt11" && answer.quoteId === id,
+      "The wallet returned an invalid invoice. Ask for a new request.", "INVALID_RESPONSE");
+    // The quote leaves out a part of a sat that the invoice asks for.
+    requires(parsed.amountSats > 0 && parsed.amountSats - (parsed.amountMsat ? 1 : 0) === amountSats &&
+      answer.assetId === unit.assetId && answer.amountUnits === units,
+      "The invoice amount differs from your request. Do not share it.", "AMOUNT_CONFLICT");
+    const decoded = await this._post("/invoice/decode", { bolt11: parsed.invoice }, true);
+    this._assertEpoch(epoch);
+    const paymentHash = text(decoded.paymentHash).toLowerCase();
+    requires(HASH.test(paymentHash) && answer.paymentHash === paymentHash,
+      "The wallet returned inconsistent payment details. Do not share this request.", "INVALID_RESPONSE");
+    const createdAt = Number(decoded.timestamp) * 1000;
+    const expiresAt = createdAt + Number(decoded.expiry ?? 3600) * 1000;
+    requires(Number.isFinite(expiresAt) && expiresAt > this._now(),
+      "The created request has expired. Create a new receive request.", "INVOICE_EXPIRED");
+    // Until the module's history lists it, this says which unit it is in.
+    this._rowsKnown(walletId).rows.set(paymentHash, {
+      id, kind: "receive", phase: "waiting", at: createdAt, unit, units, feeUnits: openingFeeUnits, sats: amountSats, paymentHash, description, read: 0,
+    });
+    return {
+      id,
+      uri: parsed.invoice,
+      bolt11: parsed.invoice,
+      paymentHash,
+      amountSats,
+      unit, units, openingFeeUnits,
+      description,
+      feeSats: 0,
+      createdAt,
+      expiresAt,
+      warnings: [],
+      bitcoinTracking: "lightning-only",
+      demo: false,
+    };
+  }
+  async quoteReceive({ amountSats, amountUnits, description, mode, requestId, peer } = {}) {
     validateReceiveMode(mode);
     const namedPeer = peer === undefined || peer === null ? undefined : validatePubkey(peer);
     requires(requestId === undefined || (mode === "offline" && typeof requestId === "string" && /^[a-zA-Z0-9_-]{16,160}$/.test(requestId)),
@@ -3520,10 +4079,21 @@ export class WalletClient {
     requires(!previous?.inFlight, "This request is still being prepared.", "RECEIVE_BUSY");
     const epoch = this._epoch;
     const amount = amountOptional(amountSats);
+    const units = unitsOptional(amountUnits);
     const requestedDescription = receiveDescription(description);
     requires(!previous || (previous.walletId === this.connection.walletId && previous.plan === "offline" && previous.quote.amountSats === amount && previous.quote.description === requestedDescription),
       "This request ID belongs to a different payment request.", "INVALID_REVIEW");
     const rec = await this._record();
+    const assets = rec.assets === true;
+    requires(units === null || assets, assetMessage("ASSETS_UNAVAILABLE"), "ASSETS_UNAVAILABLE");
+    if (assets) {
+      this._assertEpoch(epoch);
+      // Receiving offline can ask the primary for a channel.
+      requires(mode !== "offline", NOT_OFFLINE, "RECEIVE_UNAVAILABLE");
+      const unit = await this._unitNow();
+      if (unit) return this._quoteUnits({ epoch, rec, unit, units, typed: amount, description: requestedDescription });
+      requires(units === null, IN_BITCOIN, "INVALID_AMOUNT");
+    }
     const [channels, peers] = await Promise.all([
       this._get("/channels"),
       this._get("/peers"),
@@ -3545,6 +4115,7 @@ export class WalletClient {
       previousPrimary: retainedKeys(rec.lfbw),
       setup: rec.lfbw.setup,
       primaryConnected: connected,
+      assets,
     });
     let offlineQuote;
     let steered;
@@ -3561,7 +4132,7 @@ export class WalletClient {
       const config = await this.getConfig();
       requires(
         config.offlineReceiveAvailable === true,
-        "This wallet does not support offline receiving.",
+        NOT_OFFLINE,
         "RECEIVE_UNAVAILABLE",
       );
       requires(amount != null, "Enter an amount for this payment request.", "AMOUNT_REQUIRED");
@@ -3584,6 +4155,8 @@ export class WalletClient {
       plan.kind !== "refuse",
       plan.code === "PRIMARY_DOWN"
         ? "Your primary node needs to reconnect before creating this request."
+        : ["INSUFFICIENT_INBOUND", "NO_CHANNEL"].includes(plan.code)
+        ? assetMessage(plan.code)
         : "Your wallet is still getting ready. Retry setup from Settings.",
       plan.code || "NOT_READY",
     );
@@ -3667,6 +4240,7 @@ export class WalletClient {
       peer: steered?.peer,
       feePolicy,
       offlineQuote,
+      ...(assets ? { assets } : {}),
       ...(previous?.walletId === this.connection.walletId && previous.plan === "offline" ? { preparedRequest: previous.preparedRequest } : {}),
     });
     return quote;
@@ -3691,8 +4265,18 @@ export class WalletClient {
     );
     requires(!held.inFlight, "This request is still being prepared.", "RECEIVE_BUSY");
     held.inFlight = true;
-    if (held.plan !== "offline") this._receiveQuotes.delete(quote.id);
+    if (held.plan !== "offline" && held.plan !== "units") this._receiveQuotes.delete(quote.id);
     try {
+    // The wallet may have switched since the quote, or be about to.
+    if (held.assets) {
+      const unit = await this._unitNow();
+      requires(unit?.assetId === quote.unit?.assetId, "The wallet holds another unit now. Review this receive request again.", "INVALID_REVIEW");
+    }
+    if (held.plan === "units") {
+      const request = await this._receiveUnits(held);
+      this._receiveQuotes.delete(quote.id);
+      return request;
+    }
     if (held.plan === "offline") {
       const validateRetry = async request => {
         requires(request.expiresAt > this._now(), "The created request has expired. Create a new receive request.", "INVOICE_EXPIRED");
@@ -3727,8 +4311,9 @@ export class WalletClient {
     }
     const amount = quote.amountSats;
     let address;
-    let lightningOnly = false;
-    try {
+    // A coin sent to an address of a wallet with assets never enters its channel.
+    let lightningOnly = held.assets === true;
+    if (!lightningOnly) try {
       const addressResult = await this._post("/address/new", {});
       this._assertEpoch(epoch);
       address = addressResult?.address;
@@ -3826,11 +4411,11 @@ export class WalletClient {
     let funding;
     let fundingExpires;
     const warnings = [...quote.warnings];
-    if (lightningOnly)
+    if (lightningOnly && !held.assets)
       warnings.push(
         "This request accepts Lightning. Bitcoin receiving will be available again after an existing Bitcoin receive address is used.",
       );
-    else if (held.plan !== "offline")
+    else if (!lightningOnly && held.plan !== "offline")
       try {
         const f = await this._post("/direct-funding/request", {
           ...(amount != null ? { amountSats: amount } : {}),
@@ -4143,8 +4728,9 @@ export class WalletClient {
         (row) => row.paymentHash === request.paymentHash,
       );
       // Self-pay/outgoing records remain separate; never relabel them as income.
-      // Nor units their payer took back, whatever the engine's record says.
-      if (existing?.kind === "sent" || existing?.asset?.lost) continue;
+      // Nor units that have not come yet, or that their payer took back,
+      // whatever the engine's record says.
+      if (existing?.kind === "sent" || existing?.asset?.lost || (unitsKnown(existing) && existing.status !== "completed")) continue;
       const observation = cache.get(request.paymentHash);
       const status = observation?.status;
       const received = status && status.phase !== "waiting";
@@ -4290,7 +4876,28 @@ export class WalletClient {
       return new Map();
     }
   }
+  /** How a request in units stands. The module says it, and Activity once the module has dropped the request. */
+  async _unitsStatus({ paymentHash: hash, unit, amountSats, demo }) {
+    const epoch = this._epoch;
+    const { walletId } = this.connection;
+    const paymentHash = text(hash).toLowerCase();
+    requires(!demo && HASH.test(paymentHash) && readAsset(unit),
+      "Check the original receive request before tracking this payment.", "INVALID_REQUEST");
+    let read;
+    try {
+      read = readRequest(await this._asset(`/receive?paymentHash=${paymentHash}`, { walletId }), paymentHash);
+    } catch (error) {
+      if (!unknownToModule(error)) throw error;
+      const { asset } = (await this._ledgerFor(walletId)).get(`payment:${paymentHash}`) ?? {};
+      requires(asset, "This wallet knows no such request.", "NOT_FOUND");
+      read = { phase: asset.lost ? "lost" : "paid", units: asset.units };
+    }
+    this._assertEpoch(epoch);
+    requires(read, assetMessage("INVALID_RESPONSE"), "INVALID_RESPONSE");
+    return requestStatus({ paymentHash, unit, amountSats }, read);
+  }
   async getReceiveStatus(request) {
+    if (request?.unit) return this._unitsStatus(request);
     const epoch = this._epoch;
     const [payments, invoices] = await Promise.all([
       this._get("/payments"),
@@ -4645,7 +5252,7 @@ export class WalletClient {
     const target = switchTarget(to);
     const epoch = this._epoch;
     await this._requireAssets();
-    const check = readCheck(await this._asset(`/switch?to=${target ?? "bitcoin"}`));
+    const check = readCheck(await this._asset(`/switch?to=${target ?? "bitcoin"}`), this._now());
     this._assertEpoch(epoch);
     requires(check, assetMessage("INVALID_RESPONSE"), "INVALID_RESPONSE");
     return check;
@@ -4674,7 +5281,7 @@ export class WalletClient {
   async convert(review) {
     const { walletId } = this.connection;
     // One at a time: a second could be refused while the first begins the same switch.
-    requires(!this._switchStarts.has(walletId), assetMessage("SWITCH_IN_PROGRESS"), "SWITCH_IN_PROGRESS");
+    requireNoSwitch(this._switchStarts.has(walletId));
     const held = this._conversionReviews.get(review?.id);
     const usable = held?.walletId === walletId && held.review.expiresAt > this._now();
     // A review that was sent before is answered with its switch: an error would say that none started.
@@ -4687,14 +5294,10 @@ export class WalletClient {
     this._switchStarts.add(walletId);
     try {
       // Nor does another one take the place of a switch that runs, or may.
-      const last = this._switches.get(walletId)?.conversion;
-      if (last && last.id !== review.id && isUnderWay(last)) {
-        const stands = await this._findSwitch(walletId, last.id).catch(() => last);
-        requires(!isUnderWay(stands), assetMessage("SWITCH_IN_PROGRESS"), "SWITCH_IN_PROGRESS");
-        // Another wallet or primary may have been chosen meanwhile.
-        requires(this._conversionReviews.get(review.id) === held,
-          "Ask for the price of this switch again before you start it.", "INVALID_REVIEW");
-      }
+      requireNoSwitch(await this._switchRuns(walletId, review.id));
+      // Another wallet or primary may have been chosen meanwhile.
+      requires(this._conversionReviews.get(review.id) === held,
+        "Ask for the price of this switch again before you start it.", "INVALID_REVIEW");
       this._conversionReviews.delete(review.id);
       return await this._startSwitch(walletId, held.review);
     } finally {
@@ -4725,12 +5328,12 @@ export class WalletClient {
         // The module writes a switch down before it starts it, so after its own
         // refusal one it does not know never began. After any other error the
         // request may still be on its way.
-        if (!before && problem.refused && unknownSwitch(error)) throw problem;
+        if (!before && problem.refused && unknownToModule(error)) throw problem;
         const known = this._knownSwitch(walletId, id);
         // A snapshot may have heard of it meanwhile.
         if (known && !known.mayStartUntil) return clone(known.conversion);
         const conversion = readConversion({ ...reviewed, reason: problem.refused ? problem.code : undefined });
-        const mayStartUntil = expiresAt + SWITCH_MARGIN_MS;
+        const mayStartUntil = expiresAt + START_MARGIN_MS;
         this._switches.set(walletId, { at: known?.at ?? this._now(), mayStartUntil, conversion: clone(conversion) });
         return conversion;
       }
@@ -4738,7 +5341,7 @@ export class WalletClient {
   }
   /** A switch by the ID of its review: how it stands now. */
   async getConversion(id) {
-    requires(switchId(id), "Choose a switch by its ID.", "INVALID_PARAMS");
+    requires(idOrNull(id), "Choose a switch by its ID.", "INVALID_PARAMS");
     const epoch = this._epoch;
     await this._requireAssets();
     try {
@@ -4746,7 +5349,7 @@ export class WalletClient {
       this._assertEpoch(epoch);
       return conversion;
     } catch (error) {
-      throw unknownSwitch(error) ? new WalletError("This wallet knows no such switch.", error.code, error.status) : error;
+      throw unknownToModule(error) ? new WalletError("This wallet knows no such switch.", error.code, error.status) : error;
     }
   }
   async _writePrimaries(path, body) {
@@ -4807,18 +5410,27 @@ export class WalletClient {
 // of its splice: about 117 vB, so 350 sats at the preview's normal rate.
 const DEMO_FEE_RATES = { fast: 4, normal: 3, slow: 2, minimum: 1 };
 const DEMO_SPLICE_WEIGHT = 466;
+/** What the preview can receive in bitcoin. */
+const DEMO_RECEIVABLE_SATS = 715350;
 export class DemoWalletClient {
   /**
    * `unit` previews a wallet that can hold assets: one of DEMO_ASSETS by its
    * ID, or null for bitcoin. Left out, the preview knows no assets. A switch
-   * goes through its phases by the clock `now`, and ends as `switchEnds` says.
+   * and a request in units go through their phases by the clock `now`, and end as
+   * `switchEnds` and `receiveEnds` say. `sendEnds` says how a payment in units ends.
    */
-  constructor({ unit, now = () => Date.now(), switchEnds = "done" } = {}) {
+  constructor({ unit, now = () => Date.now(), switchEnds = "done", sendEnds = "paid", receiveEnds = "paid" } = {}) {
     requires(demoEnds(switchEnds), "Choose a way for the preview's switch to end.", "INVALID_PARAMS");
+    requires(DEMO_SEND_ENDS.has(sendEnds) && DEMO_RECEIVE_ENDS.has(receiveEnds),
+      "Choose a way for the preview's payments to end.", "INVALID_PARAMS");
     this.demo = true;
     this._now = now;
     this._switchEnds = switchEnds;
+    this._sendEnds = sendEnds;
+    this._receiveEnds = receiveEnds;
     this._switch = null;
+    // The requests in units and how each stands.
+    this._requests = [];
     this.connection = { url: "demo:", token: "", walletId: "demo-wallet" };
     this.wallet = {
       id: "demo-wallet",
@@ -4963,9 +5575,12 @@ export class DemoWalletClient {
   _requireNoSwitch() {
     requires(!this._moveSwitch(), assetMessage("SWITCH_IN_PROGRESS"), "SWITCH_IN_PROGRESS");
   }
-  /** Brings the preview's switch up to its clock. Null once it has ended: the wallet then holds what it got. */
+  /** Brings the preview up to its clock, and answers its switch. Null once that has ended: the wallet then holds what it got. */
   _moveSwitch() {
-    if (!this._switch) return null;
+    if (!this._switch) {
+      this._moveRequests();
+      return null;
+    }
     const conversion = demoSwitch(this._switch, this._now());
     const row = switchRow(conversion);
     const index = this._activity.findIndex(({ id }) => id === row.id);
@@ -4980,6 +5595,43 @@ export class DemoWalletClient {
     }
     this._switch = null;
     return null;
+  }
+  _moveRequests() {
+    for (const request of this._requests) {
+      const { receiveRequest: { unit, units }, phase: before } = request;
+      // Once the wallet holds another unit nobody can pay it, or take it back.
+      const held = this._unit?.assetId === unit.assetId;
+      if (before === "expired" || (!held && before !== "waiting")) continue;
+      const unpaid = demoRequest({ ...request, ends: "expired" }, this._now());
+      let phase = held ? demoRequest(request, this._now()) : unpaid;
+      const [was, is] = [before, phase].map((at) => at === "paid");
+      if (was !== is && !this._moveUnits(is ? BigInt(units) : -BigInt(units))) {
+        if (was) continue;
+        phase = unpaid;
+      }
+      request.phase = phase;
+      this._showRequest(request);
+    }
+  }
+  /** Moves units into the preview's channel, or out of it, as far as each side has them. */
+  _moveUnits(units) {
+    const total = BigInt(this._assetBalance.totalUnits) + units;
+    const room = BigInt(this._assetBalance.receivableUnits) - units;
+    if (total < 0n || room < 0n) return false;
+    this._assetBalance = demoBalance(String(total), String(room));
+    return true;
+  }
+  _showRequest({ receiveRequest, phase }) {
+    const { paymentHash, description, amountSats, createdAt, unit, units } = receiveRequest;
+    const lost = phase === "lost";
+    const row = demoRow({
+      id: `payment:${paymentHash}`, kind: phase === "paid" || lost ? "received" : "request", status: paymentStatus(phase),
+      description, amountSats, timestamp: createdAt, paymentHash, receiveRequest,
+      asset: { unit, units, feeUnits: "0", ...(lost ? { lost } : {}) },
+    });
+    const index = this._activity.findIndex(({ id }) => id === row.id);
+    if (index < 0) this._activity.unshift(row);
+    else this._activity[index] = row;
   }
   async getConfig() {
     return {
@@ -5151,7 +5803,7 @@ export class DemoWalletClient {
           closingSats: 0,
           erroredSats: 0,
         },
-        receivableSats: held ? 0 : 715350,
+        receivableSats: held ? 0 : DEMO_RECEIVABLE_SATS,
       },
       activity: clone(this._activity),
       primary: {
@@ -5171,7 +5823,8 @@ export class DemoWalletClient {
       } : {}),
       notes: [
         ...(this._looseBalance ? [
-          `${formatSats(this._looseBalance)} sats are arriving. They will become available after confirmation.`,
+          this.wallet.assets ? onChainNote(this._looseBalance)
+            : `${formatSats(this._looseBalance)} sats are arriving. They will become available after confirmation.`,
         ] : []),
         ...(held && this._unit.decimals === null ? [WHOLE_UNITS_NOTE] : []),
       ],
@@ -5188,6 +5841,7 @@ export class DemoWalletClient {
   }
   async prepareDrain({ address } = {}) {
     this._requireNoSwitch();
+    if (this.wallet.assets) throw noDrain(this._unit);
     const parsed = parsePayment(address, { network: this.wallet.network });
     requires(parsed.kind === "onchain", parsed.message || "Enter a Bitcoin address.", parsed.code || "INVALID_REQUEST");
     requires(parsed.amountSats == null, "Use an address without a requested amount to empty this wallet.", "FIXED_AMOUNT");
@@ -5227,12 +5881,58 @@ export class DemoWalletClient {
     this._sendReviews.delete(requestId);
     return clone(progress);
   }
-  async _prepareSend({ request, amountSats, max = false, feeRate } = {}, holdReview) {
-    this._requireNoSwitch();
+  /** The preview's review of an invoice that is paid with the asset it holds. */
+  _reviewUnits({ parsed, preview, typed, units: typedUnits, max }) {
+    const fixed = (parsed.lightning ?? parsed).amountSats || null;
+    const coffee = preview && typed === null && typedUnits === null && !max;
+    if (!coffee) checkUnits({ parsed, fixed, typed, units: typedUnits, max });
+    const price = demoPrice(this._unit, coffee ? { sats: 4200 } : fixed ? { sats: fixed } : { units: typedUnits });
+    requires(BigInt(price.totalUnits) <= BigInt(this._assetBalance.availableUnits), assetMessage("INSUFFICIENT_OUTBOUND"), "INSUFFICIENT_OUTBOUND");
+    const { amountSats, units, feeUnits, totalUnits, carrierSats } = price;
+    const id = uid();
+    const review = {
+      id,
+      destination: preview ? "Preview recipient" : (parsed.lightning ?? parsed).invoice,
+      description: preview ? "Coffee with a friend" : parsed.message || "Preview payment",
+      amountSats,
+      feeSats: 0,
+      feeLabel: "Maximum fee",
+      totalSats: amountSats,
+      unit: clone(this._unit), units, feeUnits, totalUnits, carrierSats,
+      route: "lightning",
+      paymentHash: `demo:${id}`,
+      expiresAt: this._now() + 60000,
+      warnings: ["Preview only. No real money will move."],
+    };
+    this._sendReviews.set(id, clone(review));
+    return review;
+  }
+  async _sendUnits(review) {
+    const id = `payment:${review.paymentHash}`;
+    const sent = this._activity.find((row) => row.id === id);
+    if (sent) return sentUnits(review, sent.status, { ...sent.asset, sats: sent.amountSats });
+    const held = this._sendReviews.get(review.id);
+    requires(held, "Review this payment again before sending.", "INVALID_REVIEW");
+    requires(JSON.stringify(review) === JSON.stringify(held), "The payment changed. Review it again before sending.", "REVIEW_CHANGED");
+    requires(held.expiresAt > this._now(), "This fee quote expired. Review the payment again.", "QUOTE_EXPIRED");
+    this._sendReviews.delete(review.id);
+    const status = DEMO_SEND_ENDS.get(this._sendEnds);
+    requires(status, assetMessage("QUOTE_CHANGED"), "QUOTE_CHANGED");
+    const { unit, units, feeUnits, totalUnits, amountSats, description, paymentHash } = held;
+    requires(status === "failed" || this._moveUnits(-BigInt(totalUnits)), assetMessage("INSUFFICIENT_OUTBOUND"), "INSUFFICIENT_OUTBOUND");
+    const row = demoRow({
+      id, kind: "sent", status, description, amountSats, timestamp: this._now(), paymentHash, asset: { unit, units, feeUnits },
+    });
+    this._activity.unshift(row);
+    return sentUnits(review, status, costOf(held));
+  }
+  async _prepareSend({ request, amountSats, amountUnits, max = false, feeRate } = {}, holdReview) {
     const parsed = parsePayment(request, { network: this.wallet.network });
     const preview = ["demo", "demo:coffee"].includes(
       text(request).trim().toLowerCase(),
     );
+    if (this.wallet.assets && !preview) requireInvoice(parsed);
+    this._requireNoSwitch();
     requires(
       preview || !["empty", "invalid"].includes(parsed.kind),
       parsed.message ||
@@ -5241,6 +5941,8 @@ export class DemoWalletClient {
     );
     const fixed = parsed.amountSats ?? parsed.lightning?.amountSats;
     const typed = amountOptional(amountSats);
+    const units = unitsOptional(amountUnits);
+    if (units !== null) this._requireAssets();
     requires(!max || fixed == null,
       "This payment request fixes its amount. Send that amount instead.", "MAX_FIXED_AMOUNT");
     requires(!max || typed == null,
@@ -5254,6 +5956,8 @@ export class DemoWalletClient {
       "The entered amount differs from the payment request.",
       "AMOUNT_CONFLICT",
     );
+    if (this._unit) return this._reviewUnits({ parsed, preview, typed, units, max });
+    requires(units === null, IN_BITCOIN, "INVALID_AMOUNT");
     const route =
       parsed.kind === "onchain" && !parsed.lightning ? "bitcoin" : "lightning";
     const rate = chosen ?? DEMO_FEE_RATES.normal;
@@ -5295,6 +5999,7 @@ export class DemoWalletClient {
     return review;
   }
   async send(review) {
+    if (review?.unit) return this._sendUnits(review);
     const held = this._sendReviews.get(review?.id);
     requires(
       held && JSON.stringify(held) === JSON.stringify(review),
@@ -5363,21 +6068,33 @@ export class DemoWalletClient {
           : "Preview payment is confirming. No real money moved.",
     };
   }
-  async quoteReceive({ amountSats, description, mode } = {}) {
+  async quoteReceive({ amountSats, amountUnits, description, mode } = {}) {
     this._requireNoSwitch();
     validateReceiveMode(mode);
     requires(
       mode !== "offline",
-      "This wallet does not support offline receiving.",
+      NOT_OFFLINE,
       "RECEIVE_UNAVAILABLE",
     );
-    const amount = amountOptional(amountSats);
+    let amount = amountOptional(amountSats);
+    const units = unitsOptional(amountUnits);
+    if (units !== null) this._requireAssets();
+    if (this._unit) {
+      checkRequestUnits(amount, units);
+      requires(BigInt(units) <= BigInt(this._assetBalance.receivableUnits), assetMessage("INSUFFICIENT_INBOUND"), "INSUFFICIENT_INBOUND");
+      amount = worth(this._unit, units);
+    } else {
+      requires(units === null, IN_BITCOIN, "INVALID_AMOUNT");
+      // A wallet with assets gets no new channel to make room.
+      requires(!this.wallet.assets || !(amount > DEMO_RECEIVABLE_SATS), assetMessage("INSUFFICIENT_INBOUND"), "INSUFFICIENT_INBOUND");
+    }
     const quote = {
       id: uid(),
       amountSats: amount,
       description: receiveDescription(description),
       feeSats: 0,
       netSats: amount,
+      ...(this._unit ? { unit: clone(this._unit), units, openingFeeUnits: "0", netUnits: units } : {}),
       expiresAt: this._now() + 60000,
       warnings: ["Preview only. This request cannot receive real funds."],
     };
@@ -5397,11 +6114,13 @@ export class DemoWalletClient {
       "QUOTE_EXPIRED",
     );
     this._receiveQuotes.delete(quote.id);
+    const { unit, units, openingFeeUnits } = quote;
     // Deliberately non-payable QR: a preview must never send funds to an example address.
     const request = {
       id: quote.id,
       uri: `beignet-demo:request/${quote.id}?amount=${quote.amountSats || 0}`,
-      address: "Preview only, no Bitcoin address",
+      ...(this.wallet.assets ? { bitcoinTracking: "lightning-only" } : { address: "Preview only, no Bitcoin address" }),
+      ...(unit ? { unit, units, openingFeeUnits, createdAt: this._now() } : {}),
       bolt11: "",
       paymentHash: `demo:${quote.id}`,
       amountSats: quote.amountSats,
@@ -5411,6 +6130,13 @@ export class DemoWalletClient {
       warnings: quote.warnings,
       demo: true,
     };
+    if (unit) {
+      const { createdAt: at, expiresAt } = request;
+      const made = { receiveRequest: clone(request), at, expiresAt, ends: this._receiveEnds, phase: "waiting" };
+      this._requests.push(made);
+      this._showRequest(made);
+      return request;
+    }
     this._activity.unshift({
       id: quote.id,
       kind: "request",
@@ -5432,6 +6158,12 @@ export class DemoWalletClient {
       "Choose a preview receive request.",
       "INVALID_REQUEST",
     );
+    if (request.unit) {
+      this._moveSwitch();
+      const made = this._requests.find(({ receiveRequest }) => receiveRequest.paymentHash === request.paymentHash);
+      requires(made, "This wallet knows no such request.", "NOT_FOUND");
+      return requestStatus(request, { phase: made.phase, units: made.receiveRequest.units });
+    }
     const activity = this._activity.find(
       (entry) =>
         entry.reference === request.paymentHash &&

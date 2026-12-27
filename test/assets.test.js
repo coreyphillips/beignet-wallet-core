@@ -44,10 +44,13 @@ both("a wallet that can hold assets and holds bitcoin shows the same bitcoin", a
     const { client } = assetWallet({
       ...holdsBitcoin, "/x/assets/state": { ...holdsBitcoin["/x/assets/state"], unit: named },
     }, options);
-    const { unit, conversion, wallet, ...rest } = await client.snapshot();
+    const { unit, conversion, wallet, notes, ...rest } = await client.snapshot();
     assert.equal(unit, null);
     assert.equal(conversion, null);
-    assert.deepEqual({ ...rest, wallet: without(wallet, "assets") }, plain);
+    assert.deepEqual({ ...rest, wallet: without(wallet, "assets") }, without(plain, "notes"));
+    // Coins on chain do not move into its channel, as they do into a plain wallet's.
+    assert.match(plain.notes.join(" "), /^2,000 sats confirmed\. They move at/);
+    assert.deepEqual(notes, ["2,000 sats are on chain, not in your channel. You cannot pay with them."]);
   }
 });
 

@@ -369,6 +369,8 @@ export interface WalletSnapshot {
 export interface SendInput {
   request: string;
   amountSats?: number | string | null;
+  /** Units of the asset the wallet holds, as `parseUnits` gives them, for an invoice that names no amount. */
+  amountUnits?: string | null;
   max?: boolean;
   /**
    * Whole sats per virtual byte for a payment to a Bitcoin address, 1 to
@@ -466,6 +468,18 @@ export interface SendReview {
    * engine's channel-send plan), when no single channel covers the amount.
    */
   channelSend?: { kind: "composite"; channels: number };
+  /**
+   * Paid with the asset the wallet holds: what the recipient's invoice takes of
+   * it, the most the fee can be, and both together, the most that leaves. The
+   * amounts in sats are then what the invoice asks for, for reference.
+   */
+  unit?: AssetUnit;
+  units?: string;
+  feeUnits?: string;
+  totalUnits?: string;
+  /** The wallet's own bitcoin that goes along with the units. */
+  carrierSats?: number;
+  paymentHash?: string;
   expiresAt: number;
   warnings: string[];
 }
@@ -482,6 +496,8 @@ export interface SendResult {
   paymentHash?: string;
   /** The engine's channel-send record behind a payment out of several channels. */
   channelSend?: { kind: "composite"; channels: number; id: string };
+  /** What a payment in units took. */
+  asset?: AssetPart;
   message: string;
 }
 export interface OfflineReservation {
@@ -496,6 +512,8 @@ export interface ReceiveInput {
   /** Refresh an interrupted offline request without changing its identity or profile. */
   requestId?: string;
   amountSats?: number | string | null;
+  /** What to ask for while the wallet holds an asset, in its units, as `parseUnits` gives them. */
+  amountUnits?: string | null;
   description?: string;
   /**
    * Omit for the default, which is unified: ordinary Lightning over existing
@@ -522,6 +540,11 @@ export interface ReceiveQuote {
   description: string;
   feeSats: number;
   netSats: number | null;
+  /** A request in units: what is asked for, what a channel for it costs, and what is left of it. */
+  unit?: AssetUnit;
+  units?: string;
+  openingFeeUnits?: string;
+  netUnits?: string;
   expiresAt: number;
   warnings: string[];
 }
@@ -541,7 +564,12 @@ export interface ReceiveRequest {
   warnings: string[];
   demo: boolean;
   createdAt?: number;
+  /** `lightning-only`: no address was given with this request, or none that can be watched. */
   bitcoinTracking?: "unique" | "ambiguous" | "lightning-only";
+  /** A request in units, for this much of the asset. `amountSats` is about what its invoice asks a payer for. */
+  unit?: AssetUnit;
+  units?: string;
+  openingFeeUnits?: string;
 }
 /** Legacy invoices have their original Lightning code but no inferred address. */
 export type ReceiveRequestDetails = Omit<ReceiveRequest, "address"> & {
@@ -549,7 +577,8 @@ export type ReceiveRequestDetails = Omit<ReceiveRequest, "address"> & {
   legacy?: boolean;
 };
 export interface ReceiveStatus {
-  phase: "waiting" | "partial" | "pending" | "completed";
+  /** `failed` is for a request in units only: they came in, and the payer's node took them back on chain. */
+  phase: "waiting" | "partial" | "pending" | "completed" | "failed";
   /** Exact address-output total, or the settled Lightning receipt amount. */
   receivedSats: number;
   /** Confirmed address-output total, or the settled Lightning receipt amount. */
@@ -565,6 +594,8 @@ export interface ReceiveStatus {
   fundingTxid?: string;
   activityId?: string;
   paymentHash?: string;
+  /** What a request in units brought, once it is completed or failed. */
+  asset?: AssetPart;
   /** All matching Bitcoin transaction IDs, deduplicated and sorted. */
   txids: string[];
   /** First matching Bitcoin transaction, for an optional Activity link. */
@@ -710,11 +741,16 @@ export interface WalletClientInterface {
   createWallet(input?: CreateWalletInput): Promise<CreatedWallet>;
   snapshot(): Promise<WalletSnapshot>;
   quoteMax(input: MaxInput): Promise<MaxQuote>;
+  /**
+   * While the wallet holds an asset, its primary holds a price for each review
+   * and each quote, at most eight unused ones: ask at the review, not at each key.
+   */
   prepareSend(input: SendInput): Promise<SendReview>;
   prepareDrain(input: DrainInput): Promise<SendReview>;
   getDrain(requestId: string): Promise<DrainProgress>;
   cancelDrain(requestId: string): Promise<DrainProgress>;
   send(review: SendReview): Promise<SendResult>;
+  /** In units it takes a price from the primary too, see `prepareSend`. */
   quoteReceive(input?: ReceiveInput): Promise<ReceiveQuote>;
   receive(quote: ReceiveQuote): Promise<ReceiveRequest>;
   getReceiveStatus(request: ReceiveRequest): Promise<ReceiveStatus>;
@@ -821,12 +857,17 @@ export class DemoWalletClient implements WalletClientInterface {
    * `unit` previews a wallet that can hold assets: the ID of one of
    * DEMO_ASSETS, or null for bitcoin. Left out, the preview knows no assets.
    * A switch goes through its phases by the clock `now`, in 20 seconds, and
-   * ends as `switchEnds` says, which is "done" if left out.
+   * ends as `switchEnds` says, which is "done" if left out. A payment in units
+   * ends as `sendEnds` says, or is refused at `send`. A request in units is
+   * paid after 5 seconds, or as `receiveEnds` says: never, or taken back
+   * 15 seconds after it was paid.
    */
   constructor(options?: {
     unit?: string | null;
     now?: () => number;
     switchEnds?: "done" | "returned" | "closed" | "stuck" | "uncertain";
+    sendEnds?: "paid" | "failed" | "uncertain" | "refused";
+    receiveEnds?: "paid" | "expired" | "lost";
   });
   readonly connection: Connection;
   readonly demo: boolean;

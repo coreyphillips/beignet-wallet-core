@@ -14,27 +14,31 @@ const FEE_SATS = 420;
 /** The bitcoin that stays under an asset's units and comes back with them. */
 const KEEPS_SATS = 1000;
 
-const worth = (unit, units) => Number((BigInt(units) * BigInt(boughtFor)) / BigInt(bought(unit)));
+export const worth = (unit, units) => Number((BigInt(units) * BigInt(boughtFor)) / BigInt(bought(unit)));
+/** What an invoice takes of an asset, and what it costs to send it. Both round up. */
+const costOf = (unit, sats) => String((BigInt(sats) * BigInt(bought(unit)) + BigInt(boughtFor) - 1n) / BigInt(boughtFor));
+const feeOf = (units) => String((BigInt(units) + 199n) / 200n);
 export const demoBalance = (totalUnits, receivableUnits) =>
   ({ totalUnits, availableUnits: totalUnits, receivableUnits, sendablePayments: 40, onChainUnits: "0" });
+
+export const demoRow = ({ id, kind, status = "completed", ...row }) => ({
+  id,
+  kind,
+  title: kind === "sent" ? "Payment sent" : kind === "received" ? "Payment received" : "Payment request",
+  feeSats: 0,
+  feeKnown: false,
+  feeEstimated: false,
+  status,
+  reference: id,
+  ...row,
+});
 
 /** What the preview holds of an asset, and the rows that say how it got there. */
 export function demoHolding(unit, now) {
   const [received, sent] = unit.decimals ? ["25000", "420"] : ["250", "42"];
   const totalUnits = String(BigInt(bought(unit)) + BigInt(received) - BigInt(sent));
-  const payment = (number, kind, description, units, timestamp) => ({
-    id: `demo-asset-${number}`,
-    kind,
-    title: kind === "sent" ? "Payment sent" : "Payment received",
-    description,
-    amountSats: worth(unit, units),
-    feeSats: 0,
-    feeKnown: false,
-    status: "completed",
-    timestamp,
-    reference: `demo-asset-${number}`,
-    asset: { unit, units },
-  });
+  const payment = (number, kind, description, units, timestamp) =>
+    demoRow({ id: `demo-asset-${number}`, kind, description, amountSats: worth(unit, units), timestamp, asset: { unit, units } });
   return {
     balance: demoBalance(totalUnits, String(BigInt(totalUnits) * 2n)),
     rows: [
@@ -93,4 +97,28 @@ export function demoSwitch({ review, ends, txid, at }, now) {
     ...(mined ? { txid, confirmations: Math.min(Math.floor((now - at - STEPS_AT[2]) / BLOCK_MS), 3), needed: 3 } : {}),
     at,
   });
+}
+
+/** The bitcoin that goes along with the preview's payment. */
+const CARRIER_SATS = 354;
+export const DEMO_SEND_ENDS = new Map([["paid", "completed"], ["failed", "failed"], ["uncertain", "uncertain"], ["refused", null]]);
+/** What the preview's payment takes: for an invoice of so many sats, or of so many units where it names none. */
+export function demoPrice(unit, { sats, units = costOf(unit, sats) }) {
+  const feeUnits = feeOf(units);
+  return {
+    amountSats: sats ?? worth(unit, units),
+    units, feeUnits, totalUnits: String(BigInt(units) + BigInt(feeUnits)),
+    carrierSats: CARRIER_SATS,
+  };
+}
+
+// When the preview's request is paid after it was made, and when its payer
+// takes the units back.
+const PAID_AFTER = 5000;
+const TAKEN_BACK_AFTER = 20000;
+export const DEMO_RECEIVE_ENDS = new Set(["paid", "expired", "lost"]);
+/** How the preview's request stands some time after it was made. */
+export function demoRequest({ at, ends, expiresAt }, now) {
+  if (ends === "expired" || now - at < PAID_AFTER) return now < expiresAt ? "waiting" : "expired";
+  return ends === "lost" && now - at >= TAKEN_BACK_AFTER ? "lost" : "paid";
 }

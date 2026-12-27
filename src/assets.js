@@ -24,6 +24,7 @@ const given = (key, value) => (value === null ? {} : { [key]: value });
 export const listOf = (value, key) => [value, value?.[key]].find(Array.isArray) ?? [];
 
 const NOT_MADE = "The switch was not made. Nothing was traded.";
+const FULL_FOR_TODAY = "That is over your primary node's limit for the day.";
 // One sentence for each code an app can meet and each phase of a switch. The
 // module's own text is never shown: it can hold what another node wrote.
 const MESSAGES = new Map([
@@ -39,8 +40,11 @@ const MESSAGES = new Map([
   ["PEER_UNREACHABLE", "Your primary node is away. Try again in a minute."],
   ["PEER_NO_ASSET_CHANNELS", "Your primary node does not offer assets."],
   ["PEER_GAVE_NO_PRICE", "Your primary node gives no price right now. Try again later."],
+  ["PRIMARY_DAILY_LIMIT", `${FULL_FOR_TODAY} Try again when a new one begins.`],
+  ["PRIMARY_LIMIT", "That is more than your primary node handles at a time. Try a smaller amount."],
+  ["PRIMARY_LIMIT invoice", "This invoice is for more than your primary node handles at a time. Ask for one with a smaller amount."],
   ["NO_CHANNEL", "This wallet has no channel yet."],
-  ["CHANNEL_HELD", "The wallet is checking its channel. Wait until that is done."],
+  ["CHANNEL_HELD", "This wallet's channel is on hold and carries no payments. If that does not pass, the channel has to be closed to get your money back."],
   ["CHANNEL_SETTLING", "The channel is getting ready. Try again soon."],
   ["CHANNEL_CLOSING", "The channel is closing. What it holds comes back on chain."],
   ["CHANNEL_FAILED", "The channel has failed and carries no payments."],
@@ -52,19 +56,23 @@ const MESSAGES = new Map([
   ["QUOTE_EXPIRED", "That price has run out. Ask again."],
   ["QUOTE_CHANGED", "The price has changed. Ask again."],
   ["RATE_TOO_COARSE", "At this price that amount cannot be named exactly. Try another amount."],
+  ["RATE_TOO_COARSE invoice", "This invoice is worth less than the smallest unit of the asset, so it cannot be paid with it."],
   ["SWITCH_IN_PROGRESS", "A switch is already under way. Wait until it is done."],
   ["SWITCH_NOTHING", "There is nothing in this wallet to switch."],
   ["SWITCH_BELOW_RESERVE", "One side of the channel holds too little for a switch. Send or receive a payment first."],
-  ["SWITCH_BUSY", "The channel is busy right now. Try again in a minute."],
-  ["SWITCH_UNFIT", "This wallet's channel cannot be switched."],
-  ["SWITCH_RECORDS", "The records of this wallet do not add up, so it does not switch."],
+  ["SWITCH_BELOW_RESERVE wallet", "Your side of the channel holds too little bitcoin for a switch. Receive a payment first."],
+  ["SWITCH_BELOW_RESERVE primary", "Your primary node's side of the channel holds too little bitcoin for a switch. Send a payment first."],
+  ["SWITCH_BUSY", "The channel is busy right now. Try again later."],
+  ["SWITCH_UNFIT", "This wallet's channel cannot be switched. That takes a new channel."],
+  ["SWITCH_RECORDS", "The records of this wallet's channel do not add up, so it cannot switch. Close the channel to get your money back."],
   ["SWITCH_PROOFS_TOO_BIG", "The history of this asset is too long for a switch."],
-  ["SWITCH_NOT_OFFERED", "Your primary node does not offer this switch."],
-  ["SWITCH_FEERATE", "The wallet cannot tell the network fee right now. Try again later."],
+  ["SWITCH_NOT_OFFERED", "Your wallet or your primary node does not offer this switch. One of them may need an update."],
+  ["SWITCH_FEERATE", "There is no usable network fee for a switch right now. Try again later."],
   ["SWITCH_FAILED", NOT_MADE],
-  ["PRIMARY_SHORT", "Your primary node does not have enough for this switch."],
-  ["PRIMARY_DECLINED", "Your primary node declined the switch."],
+  ["PRIMARY_SHORT", "Your primary node does not have enough for this switch. Ask its operator."],
+  ["PRIMARY_DECLINED", "Your wallet and your primary node did not agree on this switch. Try again, or ask the operator of your primary node."],
   ["BACKUP_MISSING", "This wallet has no backup, so it cannot switch to an asset."],
+  ["UNPAID_INVOICES", "Invoices you made in the current unit that are still unpaid can no longer be paid after the switch."],
   ["starting", "The switch is starting."],
   ["agreeing", "Your wallet and your primary node are agreeing on the switch."],
   ["confirming", "The switch is waiting for its transaction to confirm. You cannot send or receive until it is done."],
@@ -78,10 +86,35 @@ const MESSAGES = new Map([
   ["INSUFFICIENT_INBOUND", "This wallet cannot receive that much right now."],
   ["CHANNEL_BITCOIN_SHORT", "This wallet has no bitcoin left to carry a payment. Receive one first."],
   ["PEER_CHANNEL_BITCOIN_SHORT", "Your primary node cannot pay you until you pay something."],
+  ["BAD_INVOICE", "This wallet cannot read that invoice. Ask for a new one."],
+  ["INVOICE_EXPIRED", "This invoice has expired. Ask for a new one."],
+  ["AMOUNT_REQUIRED", "This invoice names no amount. Enter one."],
+  ["ALREADY_PAID", "This invoice is paid already, or its payment is on its way. Check Activity."],
+  ["ALREADY_PAID paid", "This invoice is paid already. Nothing was sent now."],
+  ["ALREADY_PAID sending", "This payment is already on its way. Follow it in Activity."],
+  ["ALREADY_PAID uncertain", "This payment was started before, and how it ended is not known. Do not pay it again. Check Activity."],
+  ["SPENDING_LIMIT", "This is over the spending limit of this wallet. Send less, or raise the limit."],
+  ["PAYMENT_NOT_ADMITTED", "The channel did not take the payment just now. Nothing was sent. Try again in a minute."],
+  ["PAYMENT_UNSUPPORTED", "This wallet pays Lightning invoices only. Ask for an invoice instead."],
+  ["PAYMENT_UNSUPPORTED link", "This wallet pays Lightning invoices only. If this link has one in it, paste that by itself, or ask for a new one."],
+  ["NO_ROUTE", "No way to the recipient was found at a fair fee, and nothing was sent. Another try later may work."],
+  ["OWN_INVOICE", "This invoice was made in this wallet, so it cannot be paid from here. Share it with whoever is to pay you."],
+  ["PAYMENT_NOT_SENT", "The payment could not be made, and nothing was sent. If it fails again, pay this invoice from another wallet."],
 ]);
 /** What a code or a phase means, in plain words. One this package does not know gets a general sentence. */
 export const assetMessage = (code) =>
   MESSAGES.get(code) ?? "The wallet could not do this with its assets. Try again later.";
+/** The same, and more to the point where the module says beside its code what is meant, or until when. */
+export function refusalMessage(code, details, now) {
+  if (code === "PRIMARY_DAILY_LIMIT" && countOrNull(details?.retryAt) !== null) {
+    // That day is not the one here, so its end is said as a wait: at most a day, whatever the clocks say.
+    const hours = Math.min(24, Math.max(1, Math.ceil((details.retryAt - now) / 3600000)));
+    return `${FULL_FOR_TODAY} Try again in ${hours === 1 ? "an hour" : `${hours} hours`}.`;
+  }
+  return MESSAGES.get(`${code} ${details?.phase ?? details?.needs?.side}`) ?? assetMessage(code);
+}
+/** What a refusal says of an invoice that names its amount, which leaves no other to try. */
+export const invoiceMessage = ({ code, message }) => MESSAGES.get(`${code} invoice`) ?? message;
 const UNREAD_WARNING = "There is a warning about this switch that this version cannot read.";
 
 export const WHOLE_UNITS_NOTE = "How many decimals your asset has is not known. Its amounts are in whole units.";
@@ -204,7 +237,8 @@ function readTarget(to) {
   const unit = readAsset(to);
   return unit && { unit, units: null };
 }
-export const switchId = (value) =>
+/** The ID of a quote, which is also that of the act it starts. */
+export const idOrNull = (value) =>
   typeof value === "string" && /^[A-Za-z0-9_-]{8,128}$/.test(value) ? value : null;
 /** How a switch stands: its phase, and why it is held or was not made where that is known. */
 function switchMessage(phase, held, reason) {
@@ -220,7 +254,7 @@ export function readConversion(value) {
   if (!value || typeof value !== "object") return null;
   const phase = SWITCH_STATUS.has(value.phase) ? value.phase : "uncertain";
   return {
-    ...given("id", switchId(value.id)),
+    ...given("id", idOrNull(value.id)),
     phase,
     message: switchMessage(phase, value.held === true, codeOrNull(value.reason)),
     gives: readSide(value.gives, value),
@@ -259,13 +293,13 @@ const readWarnings = (value) =>
     };
   });
 /** Whether a switch can be made, and what stops it. Null when the answer says neither yes nor no. */
-export function readCheck(value) {
+export function readCheck(value, now) {
   if (typeof value?.can !== "boolean") return null;
   const stopped = !value.can || value.reason != null;
   const reason = codeOrNull(value.reason) ?? "INVALID_RESPONSE";
   return {
     can: !stopped,
-    ...(stopped ? { reason, message: assetMessage(reason), ...given("retryAt", countOrNull(value.retryAt)) } : {}),
+    ...(stopped ? { reason, message: refusalMessage(reason, value, now), ...given("retryAt", countOrNull(value.retryAt)) } : {}),
     warnings: readWarnings(value),
   };
 }
@@ -275,7 +309,7 @@ export function readCheck(value) {
  * not read.
  */
 export function readQuote(value, to) {
-  const id = switchId(value?.quoteId);
+  const id = idOrNull(value?.quoteId);
   const gives = readSide(value?.gives);
   const getsAbout = readSide(value?.getsAbout);
   const feeSats = countOrNull(value?.feeSats);
@@ -329,19 +363,20 @@ const PAYMENT_STATUS = new Map([
   ["lost", "failed"],
   ["expired", "expired"],
 ]);
+export const paymentStatus = (phase) => PAYMENT_STATUS.get(phase) ?? "uncertain";
 /**
  * An asset payment by the module's row and the engine's, where it lists the
- * payment. Either can say first that it is completed. Only `lost` outranks
- * that: the payer's node took the units back on chain.
+ * payment. Either can say first that one from here has arrived. Of one to here
+ * the module alone says how it stands: the engine calls it paid before the
+ * units are counted, and goes on when the payer's node has taken them back.
  */
 function paymentRow(entry, hash, engine) {
   const lost = entry.phase === "lost";
-  const status =
-    engine?.status === "completed" && !lost ? "completed" : PAYMENT_STATUS.get(entry.phase) ?? "uncertain";
+  const status = entry.kind === "send" && engine?.status === "completed" ? engine.status : paymentStatus(entry.phase);
   const kind = entry.kind === "send" ? "sent" : status === "completed" || lost ? "received" : "request";
   return {
-    description: "",
     ...engine,
+    description: engine?.description || cleanText(entry.description, 256),
     id: `payment:${hash}`,
     kind,
     title: kind === "sent" ? "Payment sent" : kind === "received" ? "Payment received" : "Payment request",
@@ -355,6 +390,16 @@ function paymentRow(entry, hash, engine) {
     paymentHash: hash,
     asset: { ...readAssetPart(entry), ...(lost ? { lost: true } : {}) },
   };
+}
+/**
+ * Whether the payment of an invoice that the engine lists can be another one
+ * than this try of it in units. `old` says that the module named the try
+ * before and not in this read, so that it may have failed since.
+ */
+function isAnother({ phase, old }, { asset, status }) {
+  if (phase === "paid" || status === "failed") return false;
+  if (!asset) return old || phase !== "sending";
+  return status === "completed" ? old || phase === "failed" : old && phase === "failed";
 }
 /**
  * Folds the module's history into a read's rows, by row ID. The engine lists an
@@ -374,13 +419,71 @@ export function mergeAssetHistory(rows, history) {
       if (conversion.id) row = switchRow(conversion);
     } else if (entry.kind === "send" || entry.kind === "receive") {
       const hash = hexOrNull(entry.paymentHash ?? (entry.kind === "send" ? entry.id : null));
-      if (hash) row = paymentRow(entry, hash, rows.get(`payment:${hash}`));
+      const engine = rows.get(`payment:${hash}`);
+      if (entry.kind === "send" && engine && isAnother(entry, engine)) {
+        // An invoice says the same of itself whichever way it is paid.
+        engine.description ||= cleanText(entry.description, 256);
+      } else if (hash) row = paymentRow(entry, hash, engine);
     }
     if (!row || seen.has(row.id)) continue;
     seen.add(row.id);
     rows.set(row.id, row);
     if (row.conversion?.txid) rows.delete(`transaction:${row.conversion.txid}`);
   }
+}
+
+const addUp = (one, other, sum) => BigInt(one) + BigInt(other) === BigInt(sum);
+/**
+ * The price of paying an invoice with an asset. Null when it is for another
+ * invoice or another asset, or when a figure the user agrees to does not read.
+ */
+export function readPaymentQuote(value, paymentHash, assetId) {
+  const id = idOrNull(value?.quoteId);
+  const [units, feeUnits, totalUnits] = [value?.amountUnits, value?.feeUnits, value?.totalUnits].map(unitsOrNull);
+  const [amountSats, carrierSats, expiresAt] = [value?.sats, value?.carrierSats, value?.expiresAt].map(countOrNull);
+  if ([id, units, feeUnits, totalUnits, amountSats, carrierSats, expiresAt].includes(null)) return null;
+  if (value.paymentHash !== paymentHash || value.assetId !== assetId) return null;
+  if (units === "0" || !addUp(units, feeUnits, totalUnits)) return null;
+  return { id, amountSats, units, feeUnits, totalUnits, carrierSats, expiresAt };
+}
+/**
+ * How the newest payment of an invoice stands, by the module's answer about it
+ * or its row in the history: whose quote it was, and what it takes.
+ */
+export function readPayment(value, paymentHash) {
+  const quoteId = idOrNull(value?.quoteId);
+  if (!quoteId || value.paymentHash !== paymentHash) return null;
+  const { unit, units, feeUnits } = readAssetPart({ ...value, units: value.amountUnits ?? value.units });
+  const sats = countOrNull(value.sats);
+  return {
+    quoteId,
+    phase: PAYMENT_STATUS.has(value.phase) ? value.phase : "uncertain",
+    ...(units && feeUnits && sats !== null ? { cost: { unit, units, feeUnits, sats } } : {}),
+  };
+}
+/** The price of a request for exactly these units. Null when it is for others, or when a figure does not read. */
+export function readRequestQuote(value, assetId, units) {
+  const id = idOrNull(value?.quoteId);
+  const [openingFeeUnits, netUnits] = [value?.openingFeeUnits, value?.netUnits].map(unitsOrNull);
+  const [amountSats, expiresAt] = [value?.invoiceSats, value?.expiresAt].map(countOrNull);
+  if ([id, openingFeeUnits, netUnits, amountSats, expiresAt].includes(null)) return null;
+  if (value.assetId !== assetId || value.amountUnits !== units || !addUp(netUnits, openingFeeUnits, units)) return null;
+  return { id, amountSats, openingFeeUnits, netUnits, expiresAt };
+}
+/** How a request in units stands: its phase, and the units that came or were asked for. */
+export function readRequest(value, paymentHash) {
+  if (!["waiting", "expired", "paid", "lost"].includes(value?.phase) || value.paymentHash !== paymentHash) return null;
+  const units = unitsOrNull(value.phase === "paid" ? value.receivedUnits : value.amountUnits);
+  return units === null ? null : { phase: value.phase, units };
+}
+/** A payment that was started here, as the module's history lists one. */
+export const sentRow = ({ review: { paymentHash, description }, phase, at, cost }) =>
+  ({ kind: "send", phase, at, ...cost, paymentHash, description });
+/** The engine knows a request in units by its invoice alone. This is that request as an app can open and follow it. */
+export function requestInUnits({ asset, receiveRequest }) {
+  if (!receiveRequest || receiveRequest.address || !asset || asset.unit === "unknown") return receiveRequest;
+  const { legacy, ...request } = receiveRequest;
+  return { ...request, bitcoinTracking: "lightning-only", unit: asset.unit, units: asset.units };
 }
 
 /** A payment's part in units. One that does not read is still an asset's, never bitcoin. */
