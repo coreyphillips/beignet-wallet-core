@@ -10,7 +10,7 @@ const GENERAL = assetMessage("SOMETHING_NEW");
 const CODES = [
   "INVALID_PARAMS", "SERVICE_DRAINING", "QUOTE_EXPIRED", "QUOTE_CHANGED", "RATE_TOO_COARSE", "BAD_INVOICE", "INVOICE_EXPIRED", "AMOUNT_REQUIRED",
   "ALREADY_PAID", "SPENDING_LIMIT", "PAYMENT_NOT_ADMITTED", "PAYMENT_UNSUPPORTED", "OUTCOMES_UNDELIVERED", "PAYMENT_NOT_SENT", "ASSETS_STARTING",
-  "NO_ROUTE", "OWN_INVOICE",
+  "NO_ROUTE", "OWN_INVOICE", "PRIMARY_LIMIT", "PRIMARY_DAILY_LIMIT",
   "NO_PRIMARY", "PEER_UNREACHABLE", "PEER_GAVE_NO_PRICE", "INSUFFICIENT_INBOUND", "PEER_CHANNEL_BITCOIN_SHORT", "INSUFFICIENT_OUTBOUND",
   "CHANNEL_BITCOIN_SHORT", "CHANNEL_SETTLING", "CHANNEL_PAYMENTS_FULL", "NO_CHANNEL", "SWITCH_IN_PROGRESS", "CHANNEL_HELD", "CHANNEL_CLOSING",
   "CHANNEL_FAILED", "SEVERAL_CHANNELS", "RECORDS_UNREADABLE",
@@ -24,7 +24,7 @@ const plain = (message) => {
 };
 
 test("each code of paying and being paid has a plain sentence of its own", () => {
-  for (const code of [...CODES, "PAYMENT_UNSUPPORTED link"]) plain(assetMessage(code));
+  for (const code of [...CODES, "PAYMENT_UNSUPPORTED link", "PRIMARY_LIMIT invoice"]) plain(assetMessage(code));
   assert.equal(new Set(CODES.map(assetMessage)).size, CODES.length);
   // These say nothing a person could act on.
   for (const code of ["NOT_FOUND", "WALLET_ERROR"]) assert.equal(assetMessage(code), GENERAL);
@@ -45,6 +45,41 @@ both("an amount that is too small is changed where it was typed, and an invoice'
   module.price = { units: 1000n, sats: 1n };
   await refused({ request: module.invoice({ msat: null }).bolt11, amountUnits: "999" }, assetMessage("RATE_TOO_COARSE"));
   assert.match(assetMessage("RATE_TOO_COARSE"), /another amount/);
+});
+
+both("an amount over what the primary handles at a time is made smaller, by whoever can", async (options) => {
+  const { client, module, routes } = payingWallet(options);
+  for (const path of ["send/quote", "receive/quote"]) routes[`/x/assets/${path}`] = refusal("PRIMARY_LIMIT");
+  const [typed, asked] = ["PRIMARY_LIMIT", "PRIMARY_LIMIT invoice"].map(assetMessage);
+  assert.match(typed, /Try a smaller amount/);
+  assert.match(asked, /This invoice .* Ask for one with a smaller amount/);
+  const refused = (call, message) => assert.rejects(call, { name: "WalletError", code: "PRIMARY_LIMIT", message });
+  await refused(client.quoteReceive({ amountUnits: "600" }), typed);
+  await refused(client.prepareSend({ request: module.invoice({ msat: null }).bolt11, amountUnits: "600" }), typed);
+  await refused(client.prepareSend({ request: module.invoice().bolt11 }), asked);
+});
+
+both("a primary that has had enough for the day says when to come back", async (options) => {
+  const { client, module, routes, clock } = payingWallet(options);
+  const [MINUTE, HOUR] = [60000, 3600000];
+  for (const [wait, hours] of [
+    [MINUTE, "an hour"], [HOUR, "an hour"], [HOUR + 1, "2 hours"], [5 * HOUR - MINUTE, "5 hours"], [24 * HOUR, "24 hours"],
+    // One of the two clocks is wrong.
+    [-MINUTE, "an hour"], [900 * HOUR, "24 hours"],
+  ]) {
+    const retryAt = clock.now + wait;
+    const message = `Your primary node has reached its limit for the day. Try again in ${hours}.`;
+    plain(message);
+    const answer = refusal("PRIMARY_DAILY_LIMIT", { details: { retryAt } });
+    for (const path of ["send", "receive", "switch"]) routes[`/x/assets/${path}/quote`] = answer;
+    routes["/x/assets/switch"] = { can: false, reason: "PRIMARY_DAILY_LIMIT", retryAt, warnings: [] };
+    for (const call of [
+      client.prepareSend({ request: module.invoice().bolt11 }), client.quoteReceive({ amountUnits: "600" }), client.quoteConversion({ to: null }),
+    ]) await assert.rejects(call, { name: "WalletError", code: "PRIMARY_DAILY_LIMIT", message, retryAt });
+    assert.deepEqual(await client.canConvert(null), { can: false, reason: "PRIMARY_DAILY_LIMIT", message, retryAt, warnings: [] });
+  }
+  // A switch that failed for it stays in Activity, long after that day.
+  assert.match(assetMessage("PRIMARY_DAILY_LIMIT"), /when a new one begins/);
 });
 
 both("a refusal says more where the wallet does", async (options) => {
@@ -92,7 +127,7 @@ both("nothing another node wrote reaches a person, whichever call it came back o
       assert.equal(JSON.stringify(error).includes(FOREIGN), false);
       return true;
     });
-    await refused(() => client.prepareSend({ request: second }), [code, assetMessage(code === "RATE_TOO_COARSE" ? `${code} invoice` : code)]);
+    await refused(() => client.prepareSend({ request: second }), [code, assetMessage(["RATE_TOO_COARSE", "PRIMARY_LIMIT"].includes(code) ? `${code} invoice` : code)]);
     await refused(() => client.send(review));
     await refused(() => client.quoteReceive({ amountUnits: "600" }));
     await refused(() => client.receive(quote));

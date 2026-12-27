@@ -81,7 +81,7 @@ While a wallet holds an asset, the calls that pay and ask for bitcoin do so in i
 
 **A request.** `quoteReceive({amountUnits, description?})` adds `{unit, units, openingFeeUnits, netUnits}` to the quote, and `receive(quote)` answers with `unit`, `units`, `openingFeeUnits` and the invoice alone: `uri` is the invoice, there is no `address`, and `bitcoinTracking` is `'lightning-only'`. The invoice asks for bitcoin, nearly always with a part of a sat, and `amountSats` is that rounded down. If its answer gets lost, `receive` takes the same quote again and answers the same invoice. `getReceiveStatus(request)` says `completed` with `asset: {unit, units}` once units came, and `failed` with `lost: true` beside them when the payer's node took them back on chain.
 
-**Ask for a price at the review, not at each key.** Each `prepareSend` and `quoteReceive` in units has the primary hold a price, and a primary holds at most eight unused ones for a wallet. The next one is `PEER_GAVE_NO_PRICE`. A review in units is good until its price ends, which is its `expiresAt`.
+**Ask for a price at the review, not at each key.** Each `prepareSend` and `quoteReceive` in units has the primary hold a price, and a primary holds at most eight unused ones for a wallet. The next one is `PEER_GAVE_NO_PRICE`. An amount over what the primary handles at a time is `PRIMARY_LIMIT`, and once it has reached its limit for the day it is `PRIMARY_DAILY_LIMIT`, with `retryAt`. A review in units is good until its price ends, which is its `expiresAt`.
 
 **A wallet with assets has one channel**, and what follows holds whichever unit is in it. No call here opens, buys or splices a channel for it, or pays out of one on chain.
 

@@ -29,6 +29,7 @@ import {
   fillAsset,
   fillConversion,
   idOrNull,
+  invoiceMessage,
   isLater,
   isUnderWay,
   keepAsset,
@@ -2175,7 +2176,7 @@ export class WalletClient {
       );
     } catch ({ code, status, refusal }) {
       const retryAt = refusal?.details?.retryAt;
-      throw Object.assign(new WalletError(refusalMessage(code, refusal?.details), code, status), {
+      throw Object.assign(new WalletError(refusalMessage(code, refusal?.details, this._now()), code, status), {
         ...(refusal ? { refused: true } : {}),
         ...(Number.isSafeInteger(retryAt) ? { retryAt } : {}),
       });
@@ -3502,8 +3503,7 @@ export class WalletClient {
     const answer = await this._asset("/send/quote", {
       body: { request: target.invoice, ...(typedUnits === null ? {} : { amountUnits: typedUnits }) }, readOnly: true, walletId,
     }).catch((error) => {
-      // An invoice that names its amount leaves no other to try.
-      if (fixed && error.code === "RATE_TOO_COARSE") error.message = assetMessage("RATE_TOO_COARSE invoice");
+      if (fixed) error.message = invoiceMessage(error);
       throw error;
     });
     // The module refuses what was paid in units, and says how that stands. The
@@ -5220,7 +5220,7 @@ export class WalletClient {
     const target = switchTarget(to);
     const epoch = this._epoch;
     await this._requireAssets();
-    const check = readCheck(await this._asset(`/switch?to=${target ?? "bitcoin"}`));
+    const check = readCheck(await this._asset(`/switch?to=${target ?? "bitcoin"}`), this._now());
     this._assertEpoch(epoch);
     requires(check, assetMessage("INVALID_RESPONSE"), "INVALID_RESPONSE");
     return check;

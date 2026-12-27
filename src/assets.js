@@ -24,6 +24,7 @@ const given = (key, value) => (value === null ? {} : { [key]: value });
 export const listOf = (value, key) => [value, value?.[key]].find(Array.isArray) ?? [];
 
 const NOT_MADE = "The switch was not made. Nothing was traded.";
+const FULL_FOR_TODAY = "Your primary node has reached its limit for the day.";
 // One sentence for each code an app can meet and each phase of a switch. The
 // module's own text is never shown: it can hold what another node wrote.
 const MESSAGES = new Map([
@@ -39,6 +40,9 @@ const MESSAGES = new Map([
   ["PEER_UNREACHABLE", "Your primary node is away. Try again in a minute."],
   ["PEER_NO_ASSET_CHANNELS", "Your primary node does not offer assets."],
   ["PEER_GAVE_NO_PRICE", "Your primary node gives no price right now. Try again later."],
+  ["PRIMARY_DAILY_LIMIT", `${FULL_FOR_TODAY} Try again when a new one begins.`],
+  ["PRIMARY_LIMIT", "That is more than your primary node handles at a time. Try a smaller amount."],
+  ["PRIMARY_LIMIT invoice", "This invoice is for more than your primary node handles at a time. Ask for one with a smaller amount."],
   ["NO_CHANNEL", "This wallet has no channel yet."],
   ["CHANNEL_HELD", "This wallet's channel is on hold and carries no payments. If that does not pass, the channel has to be closed to get your money back."],
   ["CHANNEL_SETTLING", "The channel is getting ready. Try again soon."],
@@ -100,9 +104,17 @@ const MESSAGES = new Map([
 /** What a code or a phase means, in plain words. One this package does not know gets a general sentence. */
 export const assetMessage = (code) =>
   MESSAGES.get(code) ?? "The wallet could not do this with its assets. Try again later.";
-/** The same, and more to the point where the module says beside its code what is meant. */
-export const refusalMessage = (code, details) =>
-  MESSAGES.get(`${code} ${details?.phase ?? details?.needs?.side}`) ?? assetMessage(code);
+/** The same, and more to the point where the module says beside its code what is meant, or until when. */
+export function refusalMessage(code, details, now) {
+  if (code === "PRIMARY_DAILY_LIMIT" && countOrNull(details?.retryAt) !== null) {
+    // That day is not the one here, so its end is said as a wait: at most a day, whatever the clocks say.
+    const hours = Math.min(24, Math.max(1, Math.ceil((details.retryAt - now) / 3600000)));
+    return `${FULL_FOR_TODAY} Try again in ${hours === 1 ? "an hour" : `${hours} hours`}.`;
+  }
+  return MESSAGES.get(`${code} ${details?.phase ?? details?.needs?.side}`) ?? assetMessage(code);
+}
+/** What a refusal says of an invoice that names its amount, which leaves no other to try. */
+export const invoiceMessage = ({ code, message }) => MESSAGES.get(`${code} invoice`) ?? message;
 const UNREAD_WARNING = "There is a warning about this switch that this version cannot read.";
 
 export const WHOLE_UNITS_NOTE = "How many decimals your asset has is not known. Its amounts are in whole units.";
@@ -281,13 +293,13 @@ const readWarnings = (value) =>
     };
   });
 /** Whether a switch can be made, and what stops it. Null when the answer says neither yes nor no. */
-export function readCheck(value) {
+export function readCheck(value, now) {
   if (typeof value?.can !== "boolean") return null;
   const stopped = !value.can || value.reason != null;
   const reason = codeOrNull(value.reason) ?? "INVALID_RESPONSE";
   return {
     can: !stopped,
-    ...(stopped ? { reason, message: refusalMessage(reason, value), ...given("retryAt", countOrNull(value.retryAt)) } : {}),
+    ...(stopped ? { reason, message: refusalMessage(reason, value, now), ...given("retryAt", countOrNull(value.retryAt)) } : {}),
     warnings: readWarnings(value),
   };
 }
