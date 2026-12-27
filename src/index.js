@@ -6,6 +6,7 @@ import {
   lfbwStatus,
   planInvoice,
   homeChannel,
+  isClosed,
   primaryKeys,
   retainedKeys,
   arrivingFundsNote,
@@ -1490,8 +1491,9 @@ const requireUnpaid = (prior, code = "ALREADY_SUBMITTED") =>
 const requireNoSwitch = (running) => requires(!running, assetMessage("SWITCH_IN_PROGRESS"), "SWITCH_IN_PROGRESS");
 const IN_BITCOIN = "This wallet holds bitcoin now. Enter the amount in sats.";
 const IN_UNITS = "This wallet holds an asset. Enter the amount in its units.";
-/** What lies on chain of a wallet with assets. It does not move into its one channel, as a plain wallet's does. */
-const outsideNote = (sats) => `${formatSats(sats)} sats are on chain, not in your channel. You cannot pay with them.`;
+/** What a wallet with assets has on chain. Once it has its one channel, nothing of that moves into it, as it would in a plain wallet. */
+const onChainNote = (sats, channel = true) =>
+  `${formatSats(sats)} sats are on chain${channel ? ", not in your channel. You cannot pay with them" : ""}.`;
 const NOT_OFFLINE = "This wallet does not support offline receiving.";
 /** Emptying a wallet to an address takes ways that one with assets must not go. `unit` is what it holds. */
 const noDrain = (unit) => new WalletError(
@@ -2575,7 +2577,7 @@ export class WalletClient {
     if (rec.lfbw.setup !== "ready")
       notes.push("Wallet setup is not finished. Check Settings.");
     const apart = rec.assets === true ? status.unconfirmed + status.confirmedOnchain : 0;
-    if (apart > 0) notes.push(outsideNote(apart));
+    if (apart > 0) notes.push(onChainNote(apart, !channels.every(isClosed)));
     else if (status.unconfirmed > 0)
       notes.push(
         `${formatSats(status.unconfirmed)} sats arriving. Available after confirmation.`,
@@ -5789,7 +5791,7 @@ export class DemoWalletClient {
       } : {}),
       notes: [
         ...(this._looseBalance ? [
-          this.wallet.assets ? outsideNote(this._looseBalance)
+          this.wallet.assets ? onChainNote(this._looseBalance)
             : `${formatSats(this._looseBalance)} sats are arriving. They will become available after confirmation.`,
         ] : []),
         ...(held && this._unit.decimals === null ? [WHOLE_UNITS_NOTE] : []),

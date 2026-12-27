@@ -22,6 +22,7 @@ export const REVERT_NOTE_MS = 60 * 60 * 1000;
 export const CHANNELIZE_RETRY_MS = 2 * 60 * 1000;
 
 const CLOSED = new Set(['CLOSED', 'FORCE_CLOSED']);
+export const isClosed = (c) => CLOSED.has(c.state);
 const usable = (c) => (c.htlcUsable != null ? !!c.htlcUsable : c.state === 'NORMAL');
 
 /**

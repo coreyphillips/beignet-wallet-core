@@ -4,7 +4,7 @@ import { DEMO_ASSETS, DemoWalletClient, assetMessage, buildBip21, parsePayment }
 import { encodeFundingEnvelope } from "../src/funding-envelope.js";
 import { bech32Encode } from "../src/payment-uri.js";
 import { planInvoice } from "../src/lfbw.js";
-import { NOW, PRIMARY, assetChannel, assetWallet, both, plainChannel, without } from "./asset-fixture.js";
+import { NOW, PRIMARY, assetChannel, assetWallet, both, plainChannel, state, without } from "./asset-fixture.js";
 import { ADDRESS, AssetModule, payingWallet } from "./asset-module.js";
 
 // A wallet that can hold assets lives on one channel with its primary. It pays
@@ -237,6 +237,17 @@ both("coins on chain are said to be there, and not to be on their way", async (o
       Object.assign(routes, { "/balance": { onchain: sats, lightning: 0, assetChannelSats: 0 }, "/utxos": [{ height, valueSats: sats }] });
       assert.deepEqual((await client.snapshot()).notes, [onChain(shown)]);
     }
+  }
+});
+
+both("before a wallet has its channel, its coins are only said to be on chain", async (options) => {
+  for (const channels of [[], [{ ...assetChannel, state: "CLOSED" }], [{ ...plainChannel, state: "FORCE_CLOSED" }]]) {
+    const { client, routes } = payingWallet(options);
+    Object.assign(routes, {
+      "/channels": channels, "/balance": { onchain: 100000, lightning: 0 }, "/utxos": [{ height: 0, valueSats: 100000 }],
+      "/x/assets/state": state({ unit: null, channel: null, assetBalance: null }),
+    });
+    assert.deepEqual((await client.snapshot()).notes, ["100,000 sats are on chain."]);
   }
 });
 
