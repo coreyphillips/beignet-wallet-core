@@ -103,7 +103,9 @@ export function receivableSats(channels, primaryPubkey, previousPrimary) {
  * covers; `jit` when the primary has to provision inbound first (POST
  * /jit/invoice registers the intent with the primary, which opens a channel
  * when none exists and splices the existing one bigger when the payment
- * outgrows it); a refusal when nothing can be minted yet.
+ * outgrows it); a refusal when nothing can be minted yet. A wallet that can
+ * hold `assets` never gets an ordinary channel nor more room in the one it
+ * has, so what that one cannot take is refused.
  */
 export function planInvoice({
 	wantedSats = 0,
@@ -112,7 +114,8 @@ export function planInvoice({
 	previousPrimary = null,
 	setup,
 	primaryRunning = true,
-	primaryConnected = true
+	primaryConnected = true,
+	assets = false
 }) {
 	// `primaryPubkey` is one pubkey or the ranked list's; `primaryConnected`
 	// then says whether any primary a receive could go to is connected.
@@ -126,6 +129,10 @@ export function planInvoice({
 	// reestablish window, say) cannot provision either: the intent never
 	// reaches it, and the invoice would be minted only to fail.
 	if (!primaryConnected) return { kind: 'refuse', code: 'PRIMARY_DOWN', reason: 'not-connected' };
+	if (assets) {
+		const live = [...primaryChannels(channels, primaryPubkey), ...previousPrimaryChannels(channels, previousPrimary)];
+		return { kind: 'refuse', code: live.length > 0 ? 'INSUFFICIENT_INBOUND' : 'NO_CHANNEL' };
+	}
 	return { kind: 'jit' };
 }
 
