@@ -5,6 +5,7 @@ import {
   WalletClient,
   assetMessage,
   formatUnits,
+  parsePayment,
   parseUnits,
   type WalletClientInterface,
   type Activity,
@@ -70,6 +71,9 @@ async function verifyContract(
   const exactBudget: string | undefined = maxReview.debitMsat;
   void kept;
   void exactBudget;
+  const read = parsePayment(receive.bolt11);
+  const exactAmount: string | undefined = read.kind === "bolt11" ? read.amountMsat : undefined;
+  void exactAmount;
   const rated = await client.prepareSend({
     request: receive.address!,
     amountSats: 1000,
