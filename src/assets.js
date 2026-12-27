@@ -366,13 +366,13 @@ const PAYMENT_STATUS = new Map([
 export const paymentStatus = (phase) => PAYMENT_STATUS.get(phase) ?? "uncertain";
 /**
  * An asset payment by the module's row and the engine's, where it lists the
- * payment. Either can say first that one from here has arrived. Of one to here
- * the module alone says how it stands: the engine calls it paid before the
- * units are counted, and goes on when the payer's node has taken them back.
+ * payment. The module says how it stands: the engine calls one to here paid
+ * before the units are counted, and goes on when the payer's node has taken
+ * them back.
  */
 function paymentRow(entry, hash, engine) {
   const lost = entry.phase === "lost";
-  const status = entry.kind === "send" && engine?.status === "completed" ? engine.status : paymentStatus(entry.phase);
+  const status = paymentStatus(entry.phase);
   const kind = entry.kind === "send" ? "sent" : status === "completed" || lost ? "received" : "request";
   return {
     ...engine,
@@ -394,12 +394,13 @@ function paymentRow(entry, hash, engine) {
 /**
  * Whether the payment of an invoice that the engine lists can be another one
  * than this try of it in units. `old` says that the module named the try
- * before and not in this read, so that it may have failed since.
+ * before and not in this read, so that it may have failed since. Once the
+ * engine calls the invoice paid, so may any try that the module does not.
  */
 function isAnother({ phase, old }, { asset, status }) {
   if (phase === "paid" || status === "failed") return false;
-  if (!asset) return old || phase !== "sending";
-  return status === "completed" ? old || phase === "failed" : old && phase === "failed";
+  if (status === "completed") return true;
+  return asset ? old && phase === "failed" : old || phase !== "sending";
 }
 /**
  * Folds the module's history into a read's rows, by row ID. The engine lists an
