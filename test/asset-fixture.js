@@ -98,6 +98,7 @@ const defaults = {
  * A wallet whose engine has the asset module, over either transport. `routes`
  * replaces answers by path and may be changed while a test runs. An answer is
  * a value, a function of the body and the query, a `refusal()` or `lost()`.
+ * Two clients of one wallet share its `clock`.
  */
 export function assetWallet(routes = {}, options = {}) {
   const { transport = "host", store } = options;
@@ -106,7 +107,7 @@ export function assetWallet(routes = {}, options = {}) {
   const { assets } = { assets: true, ...options };
   const record = { ...bitcoinRecord, ...(assets === undefined ? {} : { assets }) };
   const calls = [];
-  const clock = { now: NOW };
+  const { clock = { now: NOW } } = options;
   const answer = async (method, url, body, headers) => {
     const { pathname, searchParams } = new URL(url, "http://wallet");
     const path = pathname.replace(/^\/wallets\/[^/]+\/api/, "");

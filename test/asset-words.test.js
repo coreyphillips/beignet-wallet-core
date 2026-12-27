@@ -1,0 +1,92 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { assetMessage } from "../src/index.js";
+import { both, refusal } from "./asset-fixture.js";
+import { ADDRESS, FOREIGN, payingWallet } from "./asset-module.js";
+
+// What a person reads when a payment or a request in units is refused.
+const GENERAL = assetMessage("SOMETHING_NEW");
+/** What the asset module answers to one, and why a wallet cannot send or receive. */
+const CODES = [
+  "INVALID_PARAMS", "SERVICE_DRAINING", "QUOTE_EXPIRED", "QUOTE_CHANGED", "RATE_TOO_COARSE", "BAD_INVOICE", "INVOICE_EXPIRED", "AMOUNT_REQUIRED",
+  "ALREADY_PAID", "SPENDING_LIMIT", "PAYMENT_NOT_ADMITTED", "PAYMENT_UNSUPPORTED", "OUTCOMES_UNDELIVERED", "PAYMENT_NOT_SENT", "ASSETS_STARTING",
+  "NO_PRIMARY", "PEER_UNREACHABLE", "PEER_GAVE_NO_PRICE", "INSUFFICIENT_INBOUND", "PEER_CHANNEL_BITCOIN_SHORT", "INSUFFICIENT_OUTBOUND",
+  "CHANNEL_BITCOIN_SHORT", "CHANNEL_SETTLING", "CHANNEL_PAYMENTS_FULL", "NO_CHANNEL", "SWITCH_IN_PROGRESS", "CHANNEL_HELD", "CHANNEL_CLOSING",
+  "CHANNEL_FAILED", "SEVERAL_CHANNELS", "RECORDS_UNREADABLE",
+];
+const plain = (message) => {
+  assert.match(message, /^[A-Z][^\u{2014}]*\.$/u);
+  assert.notEqual(message, GENERAL);
+  // No word of the wallet's inside, or of the network's.
+  assert.doesNotMatch(message, /splice|quote|conversion|module|extension|peer|bound|liquidity|route|hash|msat/i, message);
+  assert.doesNotMatch(message, /[A-Z]{2}/, message);
+};
+
+test("each code of paying and being paid has a plain sentence of its own", () => {
+  for (const code of CODES) plain(assetMessage(code));
+  assert.equal(new Set(CODES.map(assetMessage)).size, CODES.length);
+  // These say nothing a person could act on.
+  for (const code of ["NOT_FOUND", "WALLET_ERROR"]) assert.equal(assetMessage(code), GENERAL);
+});
+
+both("a refusal says more where the wallet does", async (options) => {
+  const { client, routes, module } = payingWallet(options);
+  const switched = (answer) => { routes["/x/assets/switch/quote"] = answer; routes["/x/assets/switch"] = answer; };
+  const said = new Set();
+  for (const side of ["wallet", "primary"]) {
+    const needs = { side, sats: 2500 };
+    switched(refusal("SWITCH_BELOW_RESERVE", { details: { needs } }));
+    await assert.rejects(client.quoteConversion({ to: null }), ({ code, message }) => {
+      plain(message);
+      said.add(message);
+      return code === "SWITCH_BELOW_RESERVE";
+    });
+    switched({ can: false, reason: "SWITCH_BELOW_RESERVE", needs, warnings: [] });
+    said.add((await client.canConvert(null)).message);
+  }
+  assert.equal(said.size, 2);
+  switched({ can: false, reason: "SWITCH_BELOW_RESERVE", needs: { side: FOREIGN }, warnings: [] });
+  assert.equal((await client.canConvert(null)).message, assetMessage("SWITCH_BELOW_RESERVE"));
+  const request = module.invoice().bolt11;
+  for (const phase of ["paid", "sending", "uncertain"]) {
+    routes["/x/assets/send/quote"] = refusal("ALREADY_PAID", { details: { phase } });
+    await assert.rejects(client.prepareSend({ request }), ({ message }) => {
+      plain(message);
+      said.add(message);
+      return true;
+    });
+  }
+  assert.equal(said.size, 5);
+});
+
+both("nothing another node wrote reaches a person, whichever call it came back on", async (options) => {
+  const details = { phase: FOREIGN, needs: { side: FOREIGN }, retryAt: FOREIGN, message: FOREIGN };
+  for (const code of [...CODES, "NOT_FOUND", "WALLET_ERROR", "SOMETHING_NEW"]) {
+    const { client, routes, module } = payingWallet(options);
+    const [first, second] = [module.invoice().bolt11, module.invoice().bolt11];
+    const review = await client.prepareSend({ request: first });
+    const quote = await client.quoteReceive({ amountUnits: "600" });
+    const request = await client.receive(await client.quoteReceive({ amountUnits: "600" }));
+    const paths = Object.keys(module.routes).filter((path) => path.startsWith("/x/assets/"));
+    for (const path of paths) if (path !== "/x/assets/state") routes[path] = refusal(code, { message: FOREIGN, details });
+    const refused = async (call, wanted = [code, assetMessage(code)]) => assert.rejects(call(), (error) => {
+      assert.deepEqual([error.name, error.code, error.message, error.retryAt], ["WalletError", ...wanted, undefined]);
+      assert.equal(JSON.stringify(error).includes(FOREIGN), false);
+      return true;
+    });
+    await refused(() => client.prepareSend({ request: second }));
+    await refused(() => client.send(review));
+    await refused(() => client.quoteReceive({ amountUnits: "600" }));
+    await refused(() => client.receive(quote));
+    // What was paid is not known here, and that it was asked for is.
+    if (code !== "NOT_FOUND") await refused(() => client.getReceiveStatus(request));
+    assert.equal(JSON.stringify(await client.snapshot()).includes(FOREIGN), false);
+    routes["/x/assets/state"] = refusal(code, { message: FOREIGN, details });
+    for (const call of [
+      () => client.prepareSend({ request: second }), () => client.quoteReceive({ amountUnits: "600" }),
+      () => client.quoteReceive({ amountSats: 600 }), () => client.prepareDrain({ address: ADDRESS }),
+    ]) await refused(call);
+    const { assetError } = await client.snapshot();
+    assert.deepEqual(assetError, { code, message: assetMessage(code) });
+  }
+});

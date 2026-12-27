@@ -1,0 +1,183 @@
+import assert from "node:assert/strict";
+import { NOW, appStore, asUnit, both, dollar, lost, settle } from "./asset-fixture.js";
+import { AssetModule, numbered, payingWallet, said } from "./asset-module.js";
+
+// The engine lists every payment, and the asset module's history says what each
+// moved, a hundred rows at a time. The rest of it is read while a payment is
+// listed that nobody has named yet.
+const HISTORY = "/x/assets/history";
+const NOT_KNOWN = { unit: "unknown", units: null };
+/** A module with that many payments behind it, the last one a minute ago. Every third was received. */
+function withPayments(count, module = new AssetModule()) {
+  const before = module.rows.length;
+  for (let i = 1; i <= count; i++) {
+    const at = NOW - (count - i + 1) * 60000;
+    const [paymentHash, id] = ["c0", "d0"].map((start) => numbered(before + i, start));
+    const [kind, direction] = i % 3 ? ["send", "OUTGOING"] : ["receive", "INCOMING"];
+    module.add({ id, kind, phase: "paid", at, updatedAt: at, units: String(1000 + i), sats: 1700 + i, paymentHash, description: `Payment ${i}`,
+      ...(kind === "send" ? { quoteId: id, feeUnits: "6" } : {}) });
+    module.payments.set(paymentHash, { paymentHash, direction, status: "COMPLETED", amountSats: 354, auxiliary: true, createdAt: at });
+  }
+  return module;
+}
+/** A payment the engine still lists and the module does not. */
+function forget(module) {
+  const paymentHash = "c1".repeat(32);
+  const amounts = { amountSats: 354, auxiliary: true };
+  module.payments.set(paymentHash, { paymentHash, direction: "OUTGOING", status: "COMPLETED", createdAt: NOW, ...amounts });
+  return paymentHash;
+}
+const unnamed = ({ activity }) => activity.filter(({ asset }) => asset?.units == null).length;
+/** The pages that were asked for since the last look. */
+const pages = ({ calls }) => {
+  const asked = calls.filter(({ path }) => path === HISTORY).map(({ query }) => query.before ?? "first");
+  calls.length = 0;
+  return asked;
+};
+
+both("payments older than the first page of the history show their units", async (options) => {
+  const wallet = payingWallet({ ...options, module: withPayments(250) });
+  const { client, module, calls } = wallet;
+  const { activity } = await client.snapshot();
+  assert.equal(activity.length, 250);
+  assert.deepEqual(activity.map(({ asset, amountSats, description }) => [asset, amountSats, description]), module.rows.map((row) =>
+    [{ unit: asUnit(dollar), units: row.units, feeUnits: row.feeUnits }, row.sats, row.description]));
+  assert.deepEqual(calls.filter(({ path }) => path === HISTORY).map(({ query }) => query), [
+    {}, { before: `after ${module.rows[99].id}`, limit: "100" }, { before: `after ${module.rows[199].id}`, limit: "100" },
+  ]);
+  // What is known is not read again.
+  pages(wallet);
+  assert.equal(unnamed(await client.snapshot()), 0);
+  assert.deepEqual(pages(wallet), ["first"]);
+});
+
+both("the history is read on only for a payment nobody has named, and no further than to it", async (options) => {
+  const store = appStore();
+  const wallet = payingWallet({ ...options, store, module: withPayments(350) });
+  const { client, module } = wallet;
+  // The engine keeps fewer payments than the module.
+  const listed = [...module.payments.values()].slice(-150);
+  wallet.routes["/payments"] = () => listed;
+  assert.equal(unnamed(await client.snapshot()), 0);
+  assert.equal(pages(wallet).length, 2);
+  // What the app has kept is known after a restart.
+  const restarted = payingWallet({ ...options, store, module });
+  restarted.routes["/payments"] = () => listed;
+  assert.equal(unnamed(await restarted.client.snapshot()), 0);
+  assert.deepEqual(pages(restarted), ["first"]);
+});
+
+both("a payment the history does not have is searched for once", async (options) => {
+  const wallet = payingWallet({ ...options, module: withPayments(250) });
+  const { client, module } = wallet;
+  const forgotten = forget(module);
+  const { activity } = await client.snapshot();
+  const [{ paymentHash, asset }, ...others] = activity.filter((row) => row.asset.units === null);
+  assert.deepEqual([paymentHash, asset, others], [forgotten, NOT_KNOWN, []]);
+  assert.equal(pages(wallet).length, 3);
+  await client.snapshot();
+  assert.deepEqual(pages(wallet), ["first"]);
+  // Nor is one the first page names, however it stands there.
+  Object.assign(module.rows[0], { phase: "sending" });
+  await client.snapshot();
+  assert.deepEqual(pages(wallet), ["first"]);
+});
+
+both("no payment is lost or doubled when rows arrive between two pages", async (options) => {
+  for (const cursor of ["by row", "by place"]) {
+    const wallet = payingWallet({ ...options, module: withPayments(250) });
+    const { client, module, routes } = wallet;
+    const read = routes[HISTORY];
+    routes[HISTORY] = async (body, query) => {
+      let answer;
+      if (cursor === "by row") answer = await read(body, query);
+      else {
+        const from = Number(query.before ?? 0);
+        answer = { rows: structuredClone(module.rows.slice(from, from + 100)), next: from + 100 < module.rows.length ? String(from + 100) : null };
+      }
+      withPayments(7, module);
+      return answer;
+    };
+    const { activity } = await client.snapshot();
+    assert.equal(new Set(activity.map(({ id }) => id)).size, activity.length);
+    assert.equal(unnamed({ activity }), 0, cursor);
+    routes[HISTORY] = read;
+    assert.equal(unnamed(await client.snapshot()), 0);
+  }
+});
+
+both("a page that fails loses nothing that was read, and the next refresh reads on", async (options) => {
+  for (const failure of [lost(), said("ASSETS_STARTING", 503)]) {
+    const wallet = payingWallet({ ...options, module: withPayments(450) });
+    const { client, routes } = wallet;
+    const read = routes[HISTORY];
+    let count = 0;
+    routes[HISTORY] = (body, query) => (++count === 3 ? failure : read(body, query));
+    const { activity, assetError } = await client.snapshot();
+    assert.equal(activity.length, 450);
+    assert.equal(unnamed({ activity }), 250);
+    assert.equal(assetError, undefined);
+    assert.equal(unnamed(await client.snapshot()), 0);
+  }
+});
+
+both("a history of thousands is read to its end, and one without an end is not", async (options) => {
+  const wallet = payingWallet({ ...options, module: withPayments(2000) });
+  assert.equal(unnamed(await wallet.client.snapshot()), 0);
+  assert.equal(pages(wallet).length, 20);
+  let place = 0;
+  for (const next of [() => `after ${++place}`, () => "the same", () => 5, () => ({}), () => undefined]) {
+    const { client, module, routes, calls } = payingWallet({ ...options, module: withPayments(3) });
+    forget(module);
+    routes[HISTORY] = () => ({ rows: structuredClone(module.rows), next: next() });
+    assert.equal(unnamed(await client.snapshot()), 1);
+    const read = pages({ calls }).length;
+    assert.equal(read <= 21, true, `${read} pages`);
+  }
+});
+
+both("pages that do not come hold a refresh up no longer than the rest of the asset part", async (options, t) => {
+  const { client, routes, clock } = payingWallet({ ...options, module: withPayments(250) });
+  const read = routes[HISTORY];
+  let go;
+  routes[HISTORY] = (body, query) => (query.before ? new Promise((resolve) => { go = () => resolve(read(body, query)); }) : read(body, query));
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const refresh = client.snapshot();
+  await settle();
+  t.mock.timers.tick(5000);
+  const { activity } = await refresh;
+  assert.deepEqual([activity.length, unnamed({ activity })], [250, 150]);
+  t.mock.timers.reset();
+  // They count once they are here.
+  assert.equal(typeof go, "function");
+  go();
+  await settle();
+  go();
+  await settle();
+  clock.now += 1000;
+  assert.equal(unnamed(await client.snapshot()), 0);
+});
+
+both("a request in units is no bitcoin request while the history does not answer", async (options) => {
+  const { client, module, routes } = payingWallet(options);
+  const own = await client.receive(await client.quoteReceive({ amountUnits: "1250" }));
+  // Another app of the same wallet asks for units too.
+  const other = payingWallet({ ...options, module });
+  const theirs = await other.client.receive(await other.client.quoteReceive({ amountUnits: "600" }));
+  const read = routes[HISTORY];
+  routes[HISTORY] = lost();
+  const requests = async () => new Map((await client.snapshot()).activity.map((row) => [row.paymentHash, [row.kind, row.asset]]));
+  let rows = await requests();
+  assert.deepEqual(rows.get(own.paymentHash), ["request", { unit: asUnit(dollar), units: "1250", feeUnits: "0" }]);
+  assert.deepEqual(rows.get(theirs.paymentHash), ["request", NOT_KNOWN]);
+  routes[HISTORY] = read;
+  rows = await requests();
+  assert.deepEqual(rows.get(theirs.paymentHash), ["request", { unit: asUnit(dollar), units: "600", feeUnits: "0" }]);
+  // It has been named once, so it keeps its units.
+  routes[HISTORY] = lost();
+  assert.deepEqual((await requests()).get(theirs.paymentHash), ["request", { unit: asUnit(dollar), units: "600", feeUnits: "0" }]);
+  // A wallet that holds bitcoin asks for bitcoin.
+  module.unit = "bitcoin";
+  const { paymentHash } = module.invoice({ sats: 700, own: true });
+  assert.deepEqual((await requests()).get(paymentHash), ["request", undefined]);
+});
