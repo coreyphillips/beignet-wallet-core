@@ -327,3 +327,23 @@ both("a request that is newer than the first page's last row needs no search", a
   assert.deepEqual(activity.filter((row) => row.kind === "request").map((row) => [row.paymentHash, row.asset]), [[paymentHash, undefined]]);
   assert.deepEqual(pages(wallet), ["first"]);
 });
+
+both("a request that is made while a refresh reads is not called one in bitcoin", async (options) => {
+  for (const count of [0, 3]) {
+    const module = withPayments(count);
+    const [here, there] = [payingWallet({ ...options, module }), payingWallet({ ...options, module })];
+    if (count) await there.client.receive(await there.client.quoteReceive({ amountUnits: "1250" }));
+    module.clock.now += 900;
+    const list = here.routes["/invoices"];
+    let theirs;
+    // Another device asks for units once the history was read, and before the list of invoices is.
+    here.routes["/invoices"] = async () => {
+      while (!here.asked(HISTORY).length) await settle();
+      theirs ??= await there.client.receive(await there.client.quoteReceive({ amountUnits: "600" }));
+      return list();
+    };
+    const asset = async () => (await here.client.snapshot()).activity.find(({ paymentHash }) => paymentHash === theirs.paymentHash).asset;
+    assert.deepEqual(await asset(), NOT_KNOWN);
+    assert.equal((await asset()).units, "600");
+  }
+});

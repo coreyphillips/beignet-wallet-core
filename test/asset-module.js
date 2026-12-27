@@ -74,8 +74,9 @@ export class AssetModule {
       "/balance": () => (inUnits() ? { onchain: 24000, lightning: 0, assetChannelSats: 21000 } : holdsBitcoin["/balance"]),
       "/liquidity": () => ({ maxSendableSats: inUnits() ? 0 : 190000 }),
       "/payments": () => [...this.payments.values()],
+      // The time of an invoice is in whole seconds.
       "/invoices": () => [...this.invoices.values()].filter((invoice) => invoice.own)
-        .map(({ own, msat, ...invoice }) => invoice),
+        .map(({ own, msat, createdAt, ...invoice }) => ({ ...invoice, createdAt: Math.floor(createdAt / 1000) })),
       "/receive/requests": (body) => {
         if (!body) return { requests: this.requests };
         const request = { ...body.request, createdAt: this.clock.now };

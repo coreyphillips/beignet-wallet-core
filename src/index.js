@@ -2792,7 +2792,11 @@ export class WalletClient {
     );
     if (assets) {
       const { missing, absent } = this._rowsKnown(walletId);
-      const untold = ({ paymentHash }) => (assets.unit && assetHistory.error) || (missing.has(paymentHash) && !absent.has(paymentHash));
+      // While an asset is held nothing is asked for in bitcoin. A request that was made since the
+      // history was read is not in it, and its time is in whole seconds.
+      const readUpTo = listOf(assetHistory.value, "rows")[0]?.at ?? 0;
+      const untold = ({ paymentHash, timestamp }) =>
+        (assets.unit && timestamp > readUpTo - 1000) || (missing.has(paymentHash) && !absent.has(paymentHash));
       for (const row of activity) {
         // Only the module's history can say which unit a request is in.
         if (row.kind === "request" && row.receiveRequest?.legacy && !row.asset && untold(row)) row.asset = readAssetPart();
