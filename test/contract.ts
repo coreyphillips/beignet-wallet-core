@@ -41,6 +41,9 @@ async function verifyContract(
   const walletSetupError: string | undefined = snapshot.wallet.lfbw?.setupError;
   void primarySetupError;
   void walletSetupError;
+  const backupPending: boolean | undefined = snapshot.wallet.firstOpenBackupPending;
+  void backupPending;
+  void (await client.createWallet({ network: "testnet", seedFrom: { walletId: snapshot.wallet.id, network: "mainnet" } }));
   const activity: Activity[] = snapshot.activity;
   const quote = await client.quoteReceive({
     amountSats: 1000,
