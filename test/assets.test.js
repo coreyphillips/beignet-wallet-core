@@ -9,17 +9,14 @@ import {
 import { bech32Encode } from "../src/payment-uri.js";
 import {
   DOLLAR, HASH, NOW, SWITCH, TXID,
-  appStore, asUnit, assetChannel, assetWallet, both, dollar, gold, holdsBitcoin, lost, plainChannel, refusal, state,
-  without,
+  appStore, asUnit, assetChannel, assetWallet, both, dollar, gold, holdsBitcoin, lost, plainChannel, refusal, settle,
+  state, without,
 } from "./asset-fixture.js";
 
 // A wallet holds one unit at a time: bitcoin, or one asset whose units travel
 // in an asset channel with its primary. What an app shows must never be a
 // wrong zero, nor take the bitcoin under the units for the wallet's balance.
 const MAX = "18446744073709551615";
-const settle = async () => {
-  for (let i = 0; i < 20; i++) await new Promise(setImmediate);
-};
 
 // The bitcoin wallet.
 
@@ -593,7 +590,8 @@ both("a switch is one transfer with what it gave, what it got, its fee and its t
     amountSats: 300000, feeSats: 420, feeKnown: true, feeEstimated: false,
     status: "completed", timestamp: NOW - 50000, reference: `switch:${SWITCH}`, txid: TXID,
     conversion: {
-      id: SWITCH, phase: "done", gives: { unit: null, sats: 300000 }, gets: { unit: asUnit(dollar), units: "178571" },
+      id: SWITCH, phase: "done", message: assetMessage("done"),
+      gives: { unit: null, sats: 300000 }, gets: { unit: asUnit(dollar), units: "178571" },
       feeSats: 420, txid: TXID, at: NOW - 50000,
     },
   });
@@ -625,7 +623,8 @@ both("a switch that is running shows in the snapshot and as one pending row", as
   }, options);
   const snapshot = await wallet.client.snapshot();
   const expected = {
-    id: SWITCH, phase: "confirming", gives: { unit: null, sats: 300000 }, gets: { unit: asUnit(dollar), units: "178571" },
+    id: SWITCH, phase: "confirming", message: `${assetMessage("confirming")} ${assetMessage("CHANNEL_HELD")}`,
+    gives: { unit: null, sats: 300000 }, gets: { unit: asUnit(dollar), units: "178571" },
     feeSats: 420, txid: TXID, confirmations: 1, needed: 3, held: true, reason: "CHANNEL_HELD",
   };
   assert.deepEqual(snapshot.conversion, expected);
@@ -637,9 +636,11 @@ both("a switch that is running shows in the snapshot and as one pending row", as
   // It stays while the module does not answer.
   wallet.routes["/x/assets/state"] = lost();
   assert.deepEqual((await wallet.client.snapshot()).conversion, expected);
-  // The history has the last word on one it lists as ended.
+  // The state is of now, and a history that lists it as ended may be of before.
   wallet.routes["/x/assets/state"] = { ...holdsBitcoin["/x/assets/state"], conversion };
   wallet.routes["/x/assets/history"] = [switched()];
+  assert.equal((await only(wallet.client)).status, "pending");
+  wallet.routes["/x/assets/state"] = holdsBitcoin["/x/assets/state"];
   assert.equal((await only(wallet.client)).status, "completed");
 });
 
@@ -653,7 +654,9 @@ both("a running switch of which only its target is said shows where it goes", as
     return wallet.client.snapshot();
   };
   const there = await running(SWITCH, DOLLAR);
-  assert.deepEqual(there.conversion, { id: SWITCH, phase: "agreeing", gives: null, gets: { unit: asUnit(dollar), units: null } });
+  assert.deepEqual(there.conversion, {
+    id: SWITCH, phase: "agreeing", message: assetMessage("agreeing"), gives: null, gets: { unit: asUnit(dollar), units: null },
+  });
   assert.equal(there.activity[0].title, "Switching to an asset");
   assert.equal(there.activity[0].amountSats, 0);
   const back = await running("back-to-bitcoin", "bitcoin");
@@ -679,15 +682,15 @@ both("a running switch the wallet's records do not name is under way all the sam
   assert.equal("conversion" in await client.snapshot(), false);
 });
 
-both("a switch that carries no time is new until it has ended, and then keeps the time it was first seen ended", async (options) => {
+both("a switch that carries no time keeps the time it was first seen", async (options) => {
   const conversion = without(switched({ phase: "confirming" }), "at");
   const wallet = assetWallet({ "/x/assets/state": state({ conversion }) }, { ...options, store: appStore() });
   assert.equal((await only(wallet.client)).timestamp, NOW);
   wallet.clock.now += 60000;
   wallet.routes["/x/assets/state"] = state({ conversion: { ...conversion, phase: "done" } });
-  assert.equal((await only(wallet.client)).timestamp, NOW + 60000);
+  assert.equal((await only(wallet.client)).timestamp, NOW);
   wallet.clock.now += 60000;
-  assert.equal((await only(wallet.client)).timestamp, NOW + 60000);
+  assert.equal((await only(wallet.client)).timestamp, NOW);
 });
 
 both("each phase of a switch has its status, and a new phase is uncertain", async (options) => {

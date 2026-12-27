@@ -26,6 +26,8 @@ import {
   WHOLE_UNITS_NOTE,
   assetMessage,
   fillAsset,
+  fillConversion,
+  isUnderWay,
   keepAsset,
   keepSwitch,
   learnAsset,
@@ -36,12 +38,15 @@ import {
   nameAssets,
   readAsset,
   readAssetPart,
+  readCheck,
   readConversion,
+  readQuote,
   readState,
+  switchId,
   switchRow,
   unitsOrNull,
 } from "./assets.js";
-import { DEMO_ASSETS, demoHolding } from "./demo-assets.js";
+import { DEMO_ASSETS, demoBalance, demoEnds, demoHolding, demoQuote, demoSwitch } from "./demo-assets.js";
 import { cleanText } from "./text.js";
 export { DEMO_ASSETS, assetMessage };
 export {
@@ -66,6 +71,9 @@ export const DEFAULT_PRIMARY_URI =
 const MAX_SATS = 2_100_000_000_000_000;
 /** How long a snapshot waits for the wallet's assets once it has the bitcoin part. */
 const ASSET_WAIT_MS = 5000;
+// How long after its price has run out a switch may still turn out to have
+// started: clocks differ, and a request can be long on its way.
+const SWITCH_MARGIN_MS = 60000;
 const FUNDING_SETUP_STATES = new Set([
   "SENT_FUNDING_CREATED",
   "SENT_FUNDING_SIGNED",
@@ -1411,6 +1419,14 @@ const validateReceiveMode = (mode) =>
     "Choose a supported receive mode.",
     "INVALID_PARAMS",
   );
+/** What a switch goes to: null for bitcoin, else an asset by its ID. */
+const switchTarget = (to) => {
+  const unit = typeof to === "string" ? readAsset(to) : null;
+  requires(to === null || unit, "Choose bitcoin or an asset to switch to.", "INVALID_PARAMS");
+  return unit?.assetId ?? null;
+};
+/** The module's own word that it knows no switch by that ID. A 404 of the engine says nothing about one. */
+const unknownSwitch = (error) => error?.refused === true && error.code === "NOT_FOUND";
 const knownRefusal = (error) =>
   error instanceof WalletError &&
   ([401, 403, 404].includes(error.status) ||
@@ -1432,6 +1448,13 @@ export class WalletClient {
     this._now = options.now || Date.now;
     this._sendReviews = new Map();
     this._receiveQuotes = new Map();
+    this._conversionReviews = new Map();
+    // By wallet, the switch last started here or seen under way: what was last
+    // said of it, when it was first known, and until when a start of it that
+    // got no answer may still begin.
+    this._switches = new Map();
+    // Wallets with the start of a switch on its way.
+    this._switchStarts = new Set();
     this._paymentLocks = new Set();
     // Direct-funding envelopes a recipient refused before anything was spent.
     // The next review of the same request pays the address instead.
@@ -1490,6 +1513,7 @@ export class WalletClient {
   // the old wallet's history.
   async _resetLedger(walletId) {
     const ledger = new Map();
+    this._switches.delete(walletId);
     this._ledgers.set(walletId, ledger);
     this._ledgerLoads.set(walletId, Promise.resolve(ledger));
     await this._saveLedger(walletId, []);
@@ -1558,6 +1582,7 @@ export class WalletClient {
     this.connection = Object.freeze({ ...this.connection, walletId: id });
     this._sendReviews.clear();
     this._receiveQuotes.clear();
+    this._conversionReviews.clear();
     this._receiveStatusCache.clear();
     this._savedReceiveRequests = [];
     this._receiveRegistryRead = false;
@@ -1571,21 +1596,21 @@ export class WalletClient {
       "WALLET_CHANGED",
     );
   }
-  _walletPath(path) {
-    requires(this.connection.walletId, "Choose a wallet first.", "NO_WALLET");
-    return `/wallets/${encodeURIComponent(
-      this.connection.walletId,
-    )}/api${path}`;
+  _walletPath(path, walletId = this.connection.walletId) {
+    requires(walletId, "Choose a wallet first.", "NO_WALLET");
+    return `/wallets/${encodeURIComponent(walletId)}/api${path}`;
   }
-  async _request(path, method = "GET", body, readOnly = method === "GET") {
+  async _request(path, method = "GET", body, readOnly = method === "GET", headers) {
     let response;
     let timeout;
     const controller = readOnly ? new AbortController() : null;
     // JIT quotes have their own 15-second peer reply window. Leave room for
     // that typed result to return through the host instead of aborting first.
+    // The same peer prices a switch.
     const timeoutMs =
-      method === "GET" &&
-      /^\/wallets\/[^/]+\/api\/jit\/quote(?:\?|$)/.test(path)
+      (method === "GET" &&
+        /^\/wallets\/[^/]+\/api\/jit\/quote(?:\?|$)/.test(path)) ||
+      path.endsWith("/api/x/assets/switch/quote")
         ? 25000
         : 15000;
     if (controller) timeout = setTimeout(() => controller.abort(), timeoutMs);
@@ -1596,6 +1621,7 @@ export class WalletClient {
           Authorization: `Bearer ${this.connection.token}`,
           Accept: "application/json",
           ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+          ...headers,
         },
         ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
         credentials: "omit",
@@ -1627,11 +1653,15 @@ export class WalletClient {
       const raw =
         text(envelope?.error?.message) ||
         `Wallet host request failed (${response.status}).`;
-      throw new WalletError(
-        raw.split(this.connection.token).join("[redacted]"),
-        // A refusal by one of the daemon's modules is wrapped in the daemon's.
-        text(envelope?.error?.extension?.code) || envelope?.error?.code || "HOST_ERROR",
-        response.status,
+      // A refusal by one of the daemon's modules is wrapped in the daemon's.
+      const refusal = envelope?.error?.extension;
+      throw Object.assign(
+        new WalletError(
+          raw.split(this.connection.token).join("[redacted]"),
+          text(refusal?.code) || envelope?.error?.code || "HOST_ERROR",
+          response.status,
+        ),
+        refusal ? { refusal } : {},
       );
     }
     if (!envelope || !Object.prototype.hasOwnProperty.call(envelope, "result"))
@@ -1988,24 +2018,112 @@ export class WalletClient {
     );
     return record;
   }
-  /** Asks the asset module. A refusal keeps its code and gets this package's words. */
-  async _asset(path) {
+  /**
+   * Asks the asset module. A refusal keeps its code and gets this package's
+   * words. `refused` marks one of the module's own: only the module can say
+   * what it did or did not do.
+   */
+  async _asset(path, { body, readOnly, headers, walletId } = {}) {
     try {
-      return await this._get(`/x/assets${path}`);
-    } catch (error) {
-      throw new WalletError(assetMessage(error.code), error.code, error.status);
+      return await this._request(
+        this._walletPath(`/x/assets${path}`, walletId), body ? "POST" : "GET", body, readOnly, headers,
+      );
+    } catch ({ code, status, refusal }) {
+      const retryAt = refusal?.details?.retryAt;
+      throw Object.assign(new WalletError(assetMessage(code), code, status), {
+        ...(refusal ? { refused: true } : {}),
+        ...(Number.isSafeInteger(retryAt) ? { retryAt } : {}),
+      });
     }
   }
   /**
-   * Starts a snapshot's two reads of the asset module, once the wallet's record
-   * names one. Neither of them rejects: each answers with a value or an error.
+   * Starts a snapshot's reads of the asset module, once the wallet's record
+   * names one: the state, the history, and the switch under way by its ID.
+   * None of them rejects: each answers with a value or an error.
    */
   _askAssets(record) {
-    const ask = (path) =>
+    const { walletId } = this.connection;
+    const ask = (read) =>
       record
-        .then((rec) => (rec.assets === true ? this._asset(path) : null))
+        .then((rec) => (rec.assets === true ? read() : null))
         .then((value) => ({ value }), (error) => ({ error }));
-    return [ask("/state"), ask("/history")];
+    const state = ask(() => this._asset("/state", { walletId }));
+    const underWay = async () => {
+      const stated = readConversion((await state).value?.conversion);
+      const last = this._switches.get(walletId)?.conversion;
+      // One that was started here may not be in the state yet.
+      const id = stated?.id ?? (last && isUnderWay(last) ? last.id : null);
+      return id && this._findSwitch(walletId, id);
+    };
+    return [state, ask(() => this._asset("/history", { walletId })), ask(underWay)];
+  }
+  /** What the module says of one switch. An answer about another one is none. */
+  async _askSwitch(walletId, id, path = `/switch/status?id=${id}`, options = {}) {
+    const row = { conversion: readConversion(await this._asset(path, { ...options, walletId })) };
+    requires(row.conversion?.id === id, assetMessage("INVALID_RESPONSE"), "INVALID_RESPONSE");
+    nameAssets([row], this._knownAssets);
+    return row.conversion;
+  }
+  /**
+   * A switch by its ID, remembered if it is the one known here. One whose start
+   * got no answer may still begin until its price has run out, and the module
+   * starts none after that. From then on one it has never told of counts as
+   * never started.
+   */
+  async _findSwitch(walletId, id) {
+    try {
+      const conversion = await this._askSwitch(walletId, id);
+      return this._knownSwitch(walletId, id) ? this._hearSwitch(walletId, conversion) : conversion;
+    } catch (error) {
+      const known = this._knownSwitch(walletId, id);
+      if (!unknownSwitch(error) || !known?.mayStartUntil) throw error;
+      if (known.conversion.phase === "uncertain" && this._now() >= known.mayStartUntil)
+        known.conversion = readConversion({ ...known.conversion, phase: "returned", reason: "QUOTE_EXPIRED" });
+      return clone(known.conversion);
+    }
+  }
+  _knownSwitch(walletId, id) {
+    const known = this._switches.get(walletId);
+    return known?.conversion.id === id ? known : undefined;
+  }
+  /** Remembers what the module says of a switch, and answers it with what was known of it before. */
+  _hearSwitch(walletId, said) {
+    const known = this._knownSwitch(walletId, said.id);
+    const conversion = fillConversion(said, known?.conversion);
+    this._switches.set(walletId, { at: known?.at ?? this._now(), conversion: clone(conversion) });
+    return conversion;
+  }
+  /**
+   * Brings the switch of a snapshot together: `conversion` while it is under
+   * way, and one row, also once it is not. What was read of it just now counts
+   * most, by its ID before by the wallet's state. Then comes a history that
+   * lists it as ended, then what was last known of it. `before` is the ID of the
+   * one that was known when the reads began.
+   */
+  _addSwitch(walletId, assets, found, before, activity, ledger) {
+    const newest = this._switches.get(walletId)?.conversion.id;
+    // One that became known since is newer than any other these reads tell of.
+    const timely = (told) => (newest === before || told?.id === newest ? told : undefined);
+    const stated = timely(assets.conversion);
+    if (assets.conversion) assets.conversion = stated ?? null;
+    const said = timely(found) || stated;
+    const read = said?.id && (said === stated || said.id !== newest) ? this._hearSwitch(walletId, said) : said;
+    const last = this._switches.get(walletId)?.conversion;
+    const listed = last && activity.find((row) => row.id === `switch:${last.id}`)?.conversion;
+    if (!read && listed && !isUnderWay(listed)) this._hearSwitch(walletId, listed);
+    // One that has ended says nothing of another, which only the state can name.
+    if (read && (isUnderWay(read) || assets.conversion !== undefined)) assets.conversion = isUnderWay(read) ? read : null;
+    const known = this._switches.get(walletId);
+    if (!known) return;
+    const conversion = clone(known.conversion);
+    // The state names a switch only once its channel has begun it.
+    const unsaid = stated === undefined || ["starting", "uncertain"].includes(conversion.phase);
+    if (!read && unsaid && isUnderWay(conversion)) assets.conversion = conversion;
+    const id = `switch:${conversion.id}`;
+    const index = activity.findIndex((row) => row.id === id);
+    const row = switchRow(clone(conversion), (activity[index] ?? ledger.get(id))?.timestamp ?? known.at);
+    if (index < 0) activity.push(row);
+    else activity[index] = row;
   }
   /**
    * The asset part of a snapshot. A balance that did not read is not known:
@@ -2027,8 +2145,7 @@ export class WalletClient {
     // channel that units lie in.
     const holding = balance.assetChannelSats !== undefined || balance.assetChannelClosingSats !== undefined;
     const unit = this._assetState?.unit ?? (!told && holding ? "unknown" : null);
-    const { code } = read;
-    const conversion = "conversion" in read ? read.conversion : this._assetState?.conversion ?? undefined;
+    const { code, conversion } = read;
     const stopped = { maxUnits: null, reason: code };
     return {
       unit,
@@ -2044,6 +2161,7 @@ export class WalletClient {
     const walletId = this.connection.walletId;
     const record = this._record();
     const assetReads = this._askAssets(record);
+    const switchBefore = this._switches.get(walletId)?.conversion.id;
     const [
       ledger,
       rec,
@@ -2129,7 +2247,7 @@ export class WalletClient {
     const channelSends = config?.channelSendAvailable === true
       ? await this._get("/channel-send/list").catch(() => [])
       : [];
-    const [assetState, assetHistory] =
+    const [assetState, assetHistory, assetSwitch] =
       rec.assets === true ? await answersWithin(assetReads, ASSET_WAIT_MS) : [];
     this._assertEpoch(epoch);
     learnAssets([...ledger.values()], this._knownAssets);
@@ -2351,11 +2469,7 @@ export class WalletClient {
           (row) => row.walletId !== walletId || !failed.has(row.channelSend?.id),
         );
     }
-    // The history lists the switches that have ended, and the balance's read
-    // the one that has not.
-    const running = assets?.conversion;
-    if (running?.id && !activity.some((row) => row.id === `switch:${running.id}`))
-      activity.push(switchRow(running, ledger.get(`switch:${running.id}`)?.timestamp ?? this._now()));
+    if (assets) this._addSwitch(walletId, assets, assetSwitch.value, switchBefore, activity, ledger);
     // A switch takes the place of its transaction, also when only the ledger
     // still knows of it.
     const switchTxids = new Set(
@@ -4435,6 +4549,7 @@ export class WalletClient {
     );
     this._sendReviews.clear();
     this._receiveQuotes.clear();
+    this._conversionReviews.clear();
     return publicWallet(result);
   }
   async retrySetup() {
@@ -4473,8 +4588,7 @@ export class WalletClient {
    */
   async listAssets() {
     const epoch = this._epoch;
-    const rec = await this._record();
-    requires(rec.assets === true, assetMessage("ASSETS_UNAVAILABLE"), "ASSETS_UNAVAILABLE");
+    await this._requireAssets();
     const answer = await this._asset("/assets");
     this._assertEpoch(epoch);
     requires(Array.isArray(answer) || Array.isArray(answer?.assets), assetMessage("INVALID_RESPONSE"), "INVALID_RESPONSE");
@@ -4486,6 +4600,122 @@ export class WalletClient {
       }
     return [...assets.values()];
   }
+  /** Refuses a wallet whose engine has no asset module, before anything is asked of one. */
+  async _requireAssets() {
+    const epoch = this._epoch;
+    const rec = await this._record();
+    this._assertEpoch(epoch);
+    requires(rec.assets === true, assetMessage("ASSETS_UNAVAILABLE"), "ASSETS_UNAVAILABLE");
+  }
+  /** Whether the wallet can switch now, to bitcoin with null or to an asset by its ID, and what stops it. */
+  async canConvert(to) {
+    const target = switchTarget(to);
+    const epoch = this._epoch;
+    await this._requireAssets();
+    const check = readCheck(await this._asset(`/switch?to=${target ?? "bitcoin"}`));
+    this._assertEpoch(epoch);
+    requires(check, assetMessage("INVALID_RESPONSE"), "INVALID_RESPONSE");
+    return check;
+  }
+  /** The price of a switch, as the review that `convert` takes. */
+  async quoteConversion({ to } = {}) {
+    const target = switchTarget(to);
+    const epoch = this._epoch;
+    await this._requireAssets();
+    const answer = await this._asset("/switch/quote", { body: { to: target ?? "bitcoin" }, readOnly: true });
+    this._assertEpoch(epoch);
+    const review = readQuote(answer, target);
+    requires(review, assetMessage("INVALID_RESPONSE"), "INVALID_RESPONSE");
+    requires(review.expiresAt > this._now(), assetMessage("QUOTE_EXPIRED"), "QUOTE_EXPIRED");
+    for (const side of ["gives", "getsAbout"]) review[side] = nameAsset(review[side], this._knownAssets);
+    this._conversionReviews.set(review.id, { walletId: this.connection.walletId, review: clone(review) });
+    return review;
+  }
+  /**
+   * Starts the reviewed switch, once. The review's ID is the quote's own: it is
+   * the key of the request and what the switch is found by when the answer is
+   * lost. An error says that no switch by that ID started, or still can.
+   * Whatever may have started is answered, as `uncertain` where nobody can tell
+   * yet.
+   */
+  async convert(review) {
+    const { walletId } = this.connection;
+    // One at a time: a second could be refused while the first begins the same switch.
+    requires(!this._switchStarts.has(walletId), assetMessage("SWITCH_IN_PROGRESS"), "SWITCH_IN_PROGRESS");
+    const held = this._conversionReviews.get(review?.id);
+    const usable = held?.walletId === walletId && held.review.expiresAt > this._now();
+    // A review that was sent before is answered with its switch: an error would say that none started.
+    const sent = this._knownSwitch(walletId, review?.id);
+    if (!usable && sent) return clone(sent.conversion);
+    requires(held?.walletId === walletId, "Ask for the price of this switch again before you start it.", "INVALID_REVIEW");
+    requires(JSON.stringify(review) === JSON.stringify(held.review),
+      "The switch changed. Review it again before you start it.", "REVIEW_CHANGED");
+    requires(usable, assetMessage("QUOTE_EXPIRED"), "QUOTE_EXPIRED");
+    this._switchStarts.add(walletId);
+    try {
+      // Nor does another one take the place of a switch that runs, or may.
+      const last = this._switches.get(walletId)?.conversion;
+      if (last && last.id !== review.id && isUnderWay(last)) {
+        const stands = await this._findSwitch(walletId, last.id).catch(() => last);
+        requires(!isUnderWay(stands), assetMessage("SWITCH_IN_PROGRESS"), "SWITCH_IN_PROGRESS");
+        // Another wallet or primary may have been chosen meanwhile.
+        requires(this._conversionReviews.get(review.id) === held,
+          "Ask for the price of this switch again before you start it.", "INVALID_REVIEW");
+      }
+      this._conversionReviews.delete(review.id);
+      return await this._startSwitch(walletId, held.review);
+    } finally {
+      this._switchStarts.delete(walletId);
+    }
+  }
+  async _startSwitch(walletId, { id, gives, getsAbout: gets, feeSats, expiresAt }) {
+    const reviewed = { id, phase: "uncertain", gives, gets, feeSats };
+    // A quote that was not used can come again. How its last start ended says
+    // nothing about this one.
+    if (this._knownSwitch(walletId, id)?.conversion.phase === "returned") this._switches.delete(walletId);
+    const ask = async (path, options) =>
+      this._hearSwitch(walletId, fillConversion(await this._askSwitch(walletId, id, path, options), reviewed));
+    try {
+      return await ask("/switch/start", {
+        // Not every transport carries a header. The module takes the ID from
+        // the body as well, and starts a quote once.
+        body: { quoteId: id },
+        headers: { "X-Idempotency-Key": id },
+      });
+    } catch (problem) {
+      // A refusal is no word on an earlier start of the same quote.
+      const before = this._knownSwitch(walletId, id);
+      if (!before && knownRefusal(problem)) throw problem;
+      try {
+        return await ask();
+      } catch (error) {
+        // The module writes a switch down before it starts it, so after its own
+        // refusal one it does not know never began. After any other error the
+        // request may still be on its way.
+        if (!before && problem.refused && unknownSwitch(error)) throw problem;
+        const known = this._knownSwitch(walletId, id);
+        // A snapshot may have heard of it meanwhile.
+        if (known && !known.mayStartUntil) return clone(known.conversion);
+        const conversion = readConversion({ ...reviewed, reason: problem.refused ? problem.code : undefined });
+        const mayStartUntil = expiresAt + SWITCH_MARGIN_MS;
+        this._switches.set(walletId, { at: known?.at ?? this._now(), mayStartUntil, conversion: clone(conversion) });
+        return conversion;
+      }
+    }
+  }
+  /** A switch by the ID of its review: how it stands now. */
+  async getConversion(id) {
+    requires(switchId(id), "Choose a switch by its ID.", "INVALID_PARAMS");
+    const epoch = this._epoch;
+    await this._requireAssets();
+    try {
+      const conversion = await this._findSwitch(this.connection.walletId, id);
+      this._assertEpoch(epoch);
+      return conversion;
+    } catch (error) {
+      throw unknownSwitch(error) ? new WalletError("This wallet knows no such switch.", error.code, error.status) : error;
+    }
+  }
   async _writePrimaries(path, body) {
     const epoch = this._epoch;
     await this._requirePrimariesAvailable();
@@ -4496,6 +4726,7 @@ export class WalletClient {
     // A quote or review priced against the old list no longer holds.
     this._sendReviews.clear();
     this._receiveQuotes.clear();
+    this._conversionReviews.clear();
     return this.listPrimaries();
   }
   /** Rank a primary: by its URI, with an optional same-key onion fallback for an Iroh one, at `rank` (default last). */
@@ -4546,10 +4777,15 @@ const DEMO_SPLICE_WEIGHT = 466;
 export class DemoWalletClient {
   /**
    * `unit` previews a wallet that can hold assets: one of DEMO_ASSETS by its
-   * ID, or null for bitcoin. Left out, the preview knows no assets.
+   * ID, or null for bitcoin. Left out, the preview knows no assets. A switch
+   * goes through its phases by the clock `now`, and ends as `switchEnds` says.
    */
-  constructor({ unit } = {}) {
+  constructor({ unit, now = () => Date.now(), switchEnds = "done" } = {}) {
+    requires(demoEnds(switchEnds), "Choose a way for the preview's switch to end.", "INVALID_PARAMS");
     this.demo = true;
+    this._now = now;
+    this._switchEnds = switchEnds;
+    this._switch = null;
     this.connection = { url: "demo:", token: "", walletId: "demo-wallet" };
     this.wallet = {
       id: "demo-wallet",
@@ -4579,6 +4815,7 @@ export class DemoWalletClient {
     this._drains = new Map();
     this._sendReviews = new Map();
     this._receiveQuotes = new Map();
+    this._conversionReviews = new Map();
     this._activity = [
       {
         id: "demo-1",
@@ -4588,7 +4825,7 @@ export class DemoWalletClient {
         amountSats: 150000,
         feeSats: 0,
         status: "completed",
-        timestamp: Date.now() - 3600000,
+        timestamp: this._now() - 3600000,
         reference: "demo-received-1",
       },
       {
@@ -4599,7 +4836,7 @@ export class DemoWalletClient {
         amountSats: 4200,
         feeSats: 2,
         status: "completed",
-        timestamp: Date.now() - 86400000,
+        timestamp: this._now() - 86400000,
         reference: "demo-sent-2",
       },
       {
@@ -4610,7 +4847,7 @@ export class DemoWalletClient {
         amountSats: 50000,
         feeSats: 0,
         status: "pending",
-        timestamp: Date.now() - 172800000,
+        timestamp: this._now() - 172800000,
         reference: "demo-received-3",
       },
       {
@@ -4621,7 +4858,7 @@ export class DemoWalletClient {
         amountSats: 18450,
         feeSats: 4,
         status: "completed",
-        timestamp: Date.now() - 259200000,
+        timestamp: this._now() - 259200000,
         reference: "demo-sent-4",
       },
     ];
@@ -4632,7 +4869,7 @@ export class DemoWalletClient {
     requires(this._unit !== undefined, "Choose one of the preview's assets.", "INVALID_PARAMS");
     this.wallet.assets = true;
     if (!this._unit) return;
-    const { balance, rows } = demoHolding(this._unit, Date.now());
+    const { balance, rows } = demoHolding(this._unit, this._now());
     this._assetBalance = balance;
     this._balance = 0;
     this._looseBalance = 0;
@@ -4640,8 +4877,76 @@ export class DemoWalletClient {
     this._activity = [...rows, ...this._activity.filter((row) => row.timestamp < bought)];
   }
   async listAssets() {
-    requires(this.wallet.assets, assetMessage("ASSETS_UNAVAILABLE"), "ASSETS_UNAVAILABLE");
+    this._requireAssets();
     return clone(DEMO_ASSETS);
+  }
+  _requireAssets() {
+    requires(this.wallet.assets, assetMessage("ASSETS_UNAVAILABLE"), "ASSETS_UNAVAILABLE");
+  }
+  /** The preview's price of a switch, or the code of what stops it. */
+  _priceSwitch(to) {
+    this._requireAssets();
+    const target = switchTarget(to);
+    const unit = target && DEMO_ASSETS.find((asset) => asset.assetId === target);
+    requires(unit !== undefined, "Choose one of the preview's assets.", "INVALID_PARAMS");
+    if (this._moveSwitch()) return "SWITCH_IN_PROGRESS";
+    const held = this._unit ? { unit: this._unit, units: this._assetBalance.totalUnits } : { sats: this._balance };
+    if (target === (held.unit?.assetId ?? null)) return "SWITCH_NOTHING";
+    if (unit && held.unit) return "SWITCH_NOT_OFFERED";
+    return demoQuote(uid(), held, unit, this._now()) ?? "SWITCH_NOTHING";
+  }
+  async canConvert(to) {
+    const priced = this._priceSwitch(to);
+    return readCheck(typeof priced === "string" ? { can: false, reason: priced } : { can: true });
+  }
+  async quoteConversion({ to } = {}) {
+    const review = this._priceSwitch(to);
+    requires(typeof review !== "string", assetMessage(review), review);
+    this._conversionReviews.set(review.id, clone(review));
+    return review;
+  }
+  async convert(review) {
+    const held = this._conversionReviews.get(review?.id);
+    if (!held && this._activity.some(({ id }) => id === `switch:${review?.id}`)) return this.getConversion(review.id);
+    requires(held, "Ask for the price of this switch again before you start it.", "INVALID_REVIEW");
+    requires(JSON.stringify(review) === JSON.stringify(held),
+      "The switch changed. Review it again before you start it.", "REVIEW_CHANGED");
+    requires(held.expiresAt > this._now(), assetMessage("QUOTE_EXPIRED"), "QUOTE_EXPIRED");
+    // What was reviewed against the old balance goes with it.
+    this._sendReviews.clear();
+    this._receiveQuotes.clear();
+    this._conversionReviews.clear();
+    const txid = Array.from({ length: 64 }, () => Math.floor(Math.random() * 16).toString(16)).join("");
+    this._switch = { review: held, ends: this._switchEnds, txid, at: this._now() };
+    return clone(this._moveSwitch());
+  }
+  async getConversion(id) {
+    this._requireAssets();
+    this._moveSwitch();
+    const row = this._activity.find((entry) => entry.id === `switch:${id}`);
+    requires(row, "This wallet knows no such switch.", "NOT_FOUND");
+    return clone(row.conversion);
+  }
+  _requireNoSwitch() {
+    requires(!this._moveSwitch(), assetMessage("SWITCH_IN_PROGRESS"), "SWITCH_IN_PROGRESS");
+  }
+  /** Brings the preview's switch up to its clock. Null once it has ended: the wallet then holds what it got. */
+  _moveSwitch() {
+    if (!this._switch) return null;
+    const conversion = demoSwitch(this._switch, this._now());
+    const row = switchRow(conversion);
+    const index = this._activity.findIndex(({ id }) => id === row.id);
+    if (index < 0) this._activity.unshift(row);
+    else this._activity[index] = row;
+    if (isUnderWay(conversion)) return conversion;
+    if (conversion.phase === "done") {
+      const { unit, units, sats } = conversion.gets;
+      this._unit = unit;
+      this._assetBalance = unit ? demoBalance(units, this._switch.review.receiveUnits) : undefined;
+      this._balance = unit ? 0 : sats;
+    }
+    this._switch = null;
+    return null;
   }
   async getConfig() {
     return {
@@ -4716,6 +5021,7 @@ export class DemoWalletClient {
     this._syncPrimaryMirror();
     this._sendReviews.clear();
     this._receiveQuotes.clear();
+    this._conversionReviews.clear();
     return this._policy();
   }
   async removePrimary(pubkey) {
@@ -4726,6 +5032,7 @@ export class DemoWalletClient {
     this._syncPrimaryMirror();
     this._sendReviews.clear();
     this._receiveQuotes.clear();
+    this._conversionReviews.clear();
     return this._policy();
   }
   async reorderPrimaries(pubkeys) {
@@ -4741,6 +5048,7 @@ export class DemoWalletClient {
     this._syncPrimaryMirror();
     this._sendReviews.clear();
     this._receiveQuotes.clear();
+    this._conversionReviews.clear();
     return this._policy();
   }
   async setPrimariesThreshold(sats) {
@@ -4792,6 +5100,8 @@ export class DemoWalletClient {
     return clone(this.wallet);
   }
   async snapshot() {
+    const conversion = clone(this._moveSwitch());
+    const stopped = conversion && { maxUnits: "0", reason: "SWITCH_IN_PROGRESS" };
     const policy = this._policy();
     const held = this._unit ? this._assetBalance : null;
     return {
@@ -4820,11 +5130,11 @@ export class DemoWalletClient {
       primaries: policy.primaries,
       primariesThresholdSat: policy.thresholdSat,
       primariesReceiveTarget: policy.receiveTarget,
-      ...(this.wallet.assets ? { unit: clone(this._unit), conversion: null } : {}),
+      ...(this.wallet.assets ? { unit: clone(this._unit), conversion } : {}),
       ...(held ? {
         assetBalance: clone(held),
-        assetSend: { maxUnits: held.availableUnits },
-        assetReceive: { maxUnits: held.receivableUnits },
+        assetSend: stopped ?? { maxUnits: held.availableUnits },
+        assetReceive: stopped ?? { maxUnits: held.receivableUnits },
       } : {}),
       notes: [
         ...(this._looseBalance ? [
@@ -4832,7 +5142,7 @@ export class DemoWalletClient {
         ] : []),
         ...(held && this._unit.decimals === null ? [WHOLE_UNITS_NOTE] : []),
       ],
-      updatedAt: Date.now(),
+      updatedAt: this._now(),
       demo: true,
     };
   }
@@ -4844,6 +5154,7 @@ export class DemoWalletClient {
     return this._prepareSend(input, true);
   }
   async prepareDrain({ address } = {}) {
+    this._requireNoSwitch();
     const parsed = parsePayment(address, { network: this.wallet.network });
     requires(parsed.kind === "onchain", parsed.message || "Enter a Bitcoin address.", parsed.code || "INVALID_REQUEST");
     requires(parsed.amountSats == null, "Use an address without a requested amount to empty this wallet.", "FIXED_AMOUNT");
@@ -4857,7 +5168,7 @@ export class DemoWalletClient {
       amountSats: this._balance + this._looseBalance - closeFeeSats - sweepFeeSats,
       feeSats: closeFeeSats + sweepFeeSats, debitSats: this._balance + this._looseBalance,
       reviewedDebitSats: this._balance + this._looseBalance, feeEstimated: true,
-      txids: [], createdAt: Date.now(), expiresAt: Date.now() + 120000 };
+      txids: [], createdAt: this._now(), expiresAt: this._now() + 120000 };
     const review = {id: progress.requestId, destination: progress.address,
       description: "Empty wallet to an address", amountSats: progress.amountSats,
       feeSats: progress.feeSats, totalSats: progress.debitSats,
@@ -4884,6 +5195,7 @@ export class DemoWalletClient {
     return clone(progress);
   }
   async _prepareSend({ request, amountSats, max = false, feeRate } = {}, holdReview) {
+    this._requireNoSwitch();
     const parsed = parsePayment(request, { network: this.wallet.network });
     const preview = ["demo", "demo:coffee"].includes(
       text(request).trim().toLowerCase(),
@@ -4943,7 +5255,7 @@ export class DemoWalletClient {
         ? { feeRate: rate, feeRates: { ...DEMO_FEE_RATES } }
         : {}),
       route,
-      expiresAt: Date.now() + 60000,
+      expiresAt: this._now() + 60000,
       warnings: ["Preview only. No real money will move."],
     };
     if (holdReview) this._sendReviews.set(review.id, clone(review));
@@ -4957,7 +5269,7 @@ export class DemoWalletClient {
       "INVALID_REVIEW",
     );
     requires(
-      held.expiresAt > Date.now(),
+      held.expiresAt > this._now(),
       "The quote expired. Review again.",
       "QUOTE_EXPIRED",
     );
@@ -4969,12 +5281,12 @@ export class DemoWalletClient {
       this._looseBalance -= review.drain.sweepAmountSats + review.drain.sweepFeeSats;
       const txid = () => Array.from({ length: 64 }, () => Math.floor(Math.random() * 16).toString(16)).join("");
       const progress = { ...clone(review.drain), revision: review.drain.revision + 1, phase: "pending", feeEstimated: false,
-        startedAt: Date.now(), txids: [review.drain.closeAmountSats ? txid() : null,
+        startedAt: this._now(), txids: [review.drain.closeAmountSats ? txid() : null,
           review.drain.sweepAmountSats ? txid() : null].filter(Boolean) };
       this._drains.set(review.id, progress);
       this._activity.unshift({ id: `drain:${review.id}`, kind: "sent", title: "Emptying wallet",
         description: review.description, amountSats: progress.amountSats, feeSats: progress.feeSats,
-        feeKnown: true, feeEstimated: false, status: "pending", timestamp: Date.now(),
+        feeKnown: true, feeEstimated: false, status: "pending", timestamp: this._now(),
         reference: review.id, txid: progress.txids[0], drain: clone(progress) });
       return {id: review.id, status: "pending", amountSats: progress.amountSats,
         feeSats: progress.feeSats, feeKnown: true, feeEstimated: false, drain: clone(progress),
@@ -5003,7 +5315,7 @@ export class DemoWalletClient {
       feeSats,
       ...(payAll ? { payAll } : {}),
       status,
-      timestamp: Date.now(),
+      timestamp: this._now(),
       reference: `demo:${review.id}`,
     });
     return {
@@ -5019,6 +5331,7 @@ export class DemoWalletClient {
     };
   }
   async quoteReceive({ amountSats, description, mode } = {}) {
+    this._requireNoSwitch();
     validateReceiveMode(mode);
     requires(
       mode !== "offline",
@@ -5032,7 +5345,7 @@ export class DemoWalletClient {
       description: receiveDescription(description),
       feeSats: 0,
       netSats: amount,
-      expiresAt: Date.now() + 60000,
+      expiresAt: this._now() + 60000,
       warnings: ["Preview only. This request cannot receive real funds."],
     };
     this._receiveQuotes.set(quote.id, clone(quote));
@@ -5046,7 +5359,7 @@ export class DemoWalletClient {
       "INVALID_REVIEW",
     );
     requires(
-      held.expiresAt > Date.now(),
+      held.expiresAt > this._now(),
       "This quote expired.",
       "QUOTE_EXPIRED",
     );
@@ -5061,7 +5374,7 @@ export class DemoWalletClient {
       amountSats: quote.amountSats,
       description: quote.description,
       feeSats: 0,
-      expiresAt: Date.now() + 600000,
+      expiresAt: this._now() + 600000,
       warnings: quote.warnings,
       demo: true,
     };
@@ -5073,7 +5386,7 @@ export class DemoWalletClient {
       amountSats: quote.amountSats || 0,
       feeSats: 0,
       status: "pending",
-      timestamp: Date.now(),
+      timestamp: this._now(),
       reference: request.paymentHash,
       paymentHash: request.paymentHash,
       receiveRequest: clone(request),
@@ -5128,7 +5441,7 @@ export class DemoWalletClient {
   async refreshWallet() {}
   async retrySetup() {}
   async diagnostics() {
-    return { checkedAt: Date.now(), demo: true };
+    return { checkedAt: this._now(), demo: true };
   }
 }
 
@@ -5197,10 +5510,13 @@ export class EmbeddedWalletClient extends WalletClient {
         text(error?.extensionCode) ||
         text(error?.code) ||
         (readOnly ? "ENGINE_UNAVAILABLE" : "RESULT_UNCERTAIN");
-      throw new WalletError(
-        message,
-        code,
-        typeof error?.status === "number" ? error.status : undefined,
+      throw Object.assign(
+        new WalletError(
+          message,
+          code,
+          typeof error?.status === "number" ? error.status : undefined,
+        ),
+        text(error?.extensionCode) ? { refusal: error } : {},
       );
     }
   }
@@ -5210,6 +5526,7 @@ export class EmbeddedWalletClient extends WalletClient {
     this._closed = true;
     this._sendReviews.clear();
     this._receiveQuotes.clear();
+    this._conversionReviews.clear();
     this._closingPromise = (async () => {
       try {
         if (typeof this._runtime.close === "function")

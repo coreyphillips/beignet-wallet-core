@@ -10,6 +10,7 @@ import {
   type Activity,
   type AssetUnit,
   type Conversion,
+  type ConversionReview,
   type FeeRates,
   type Connection,
   type SendResult,
@@ -27,6 +28,7 @@ const connection: Connection = {
 const clients: WalletClientInterface[] = [
   new DemoWalletClient(),
   new DemoWalletClient({ unit: DEMO_ASSETS[0]?.assetId ?? null }),
+  new DemoWalletClient({ unit: null, now: () => 0, switchEnds: "returned" }),
   new WalletClient(connection),
 ];
 async function verifyContract(
@@ -105,6 +107,18 @@ async function verifyContract(
   const got: string | null | undefined = running?.gets?.unit ? running.gets.units : undefined;
   const paid: string | null | undefined = activity[0]?.asset?.units;
   const typed: string = parseUnits("12.50", assets[0]?.decimals ?? null);
+  const check = await client.canConvert(assets[0]?.assetId ?? null);
+  const again: number | undefined = check.can ? undefined : check.retryAt;
+  const why: string | undefined = check.message ?? check.warnings[0]?.message;
+  const price: ConversionReview = await client.quoteConversion({ to: null });
+  const pays: string =
+    price.gives.unit === null ? String(price.gives.sats) : formatUnits(price.gives.units, price.gives.unit.decimals);
+  const switched: Conversion = await client.convert(price);
+  const stands: string = (await client.getConversion(switched.id ?? price.id)).message;
+  void again;
+  void why;
+  void pays;
+  void stands;
   void holdsAssets;
   void shown;
   void stopped;

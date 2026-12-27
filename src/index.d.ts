@@ -119,6 +119,8 @@ export interface AssetLimit {
 export type ConversionSide =
   | { unit: null; sats: number | null }
   | { unit: AssetUnit; units: string | null };
+/** One side of a price, with its amount. */
+export type ConversionAmount = { unit: null; sats: number } | { unit: AssetUnit; units: string };
 export type ConversionPhase =
   | "starting"
   | "agreeing"
@@ -138,6 +140,8 @@ export interface Conversion {
   /** Missing when the wallet's records do not say which switch is under way. */
   id?: string;
   phase: ConversionPhase;
+  /** How it stands, in this package's words. */
+  message: string;
   /** Null when not known. */
   gives: ConversionSide | null;
   gets: ConversionSide | null;
@@ -151,6 +155,40 @@ export interface Conversion {
   /** The code of what stopped it, for `assetMessage`. */
   reason?: string;
   at?: number;
+}
+/** Something the user should read before a switch. */
+export interface ConversionWarning {
+  code: string;
+  message: string;
+  /** How many things it is about, where it counts any. */
+  count?: number;
+}
+/** Whether a switch can be made now. */
+export interface ConversionCheck {
+  can: boolean;
+  /** The code of what stops it, and what it means. Absent when nothing does. */
+  reason?: string;
+  message?: string;
+  /** When to ask again, in milliseconds since 1970, where the wallet can tell. */
+  retryAt?: number;
+  warnings: ConversionWarning[];
+}
+/** What a switch costs. `convert` takes it once, unchanged and before `expiresAt`. */
+export interface ConversionReview {
+  /** Also the ID of the switch it starts, for `getConversion`. */
+  id: string;
+  /** An asset by its ID, or null for bitcoin. */
+  to: string | null;
+  gives: ConversionAmount;
+  /** What the switch gets, about: the exact amount is agreed on at the start. */
+  getsAbout: ConversionAmount;
+  feeSats: number;
+  /** Bitcoin that stays under the asset's units and comes back with them. */
+  keepsSats?: number;
+  /** What the wallet can receive in the asset right after the switch. */
+  receiveUnits?: string;
+  expiresAt: number;
+  warnings: ConversionWarning[];
 }
 /** What an asset payment moved. Kept for good, also once the wallet holds another unit. */
 export interface AssetPart {
@@ -687,6 +725,19 @@ export interface WalletClientInterface {
   setPrimariesThreshold(sats: number | null): Promise<PrimariesPolicy>;
   /** The assets this wallet can switch to. Refused with ASSETS_UNAVAILABLE unless its record says `assets`. */
   listAssets(): Promise<AssetUnit[]>;
+  /** Whether the wallet can switch to an asset by its ID, or to bitcoin with null. */
+  canConvert(to: string | null): Promise<ConversionCheck>;
+  quoteConversion(input: { to: string | null }): Promise<ConversionReview>;
+  /**
+   * Starts the reviewed switch: a money call, made once and never repeated. An
+   * error says that this call started nothing, and SWITCH_IN_PROGRESS that a
+   * switch is under way already, this one or another. A review that was sent
+   * before is answered with its switch, and one that may have started as
+   * `uncertain`: ask for it with `getConversion`, never start another.
+   */
+  convert(review: ConversionReview): Promise<Conversion>;
+  /** A switch by the ID of its review. */
+  getConversion(id: string): Promise<Conversion>;
   startWallet(): Promise<void>;
   refreshWallet(): Promise<void>;
   retrySetup(): Promise<void>;
@@ -695,6 +746,8 @@ export interface WalletClientInterface {
 export class WalletError extends Error {
   code: string;
   status?: number;
+  /** When to try again, in milliseconds since 1970, where the asset module says so. */
+  retryAt?: number;
   constructor(message: string, code?: string, status?: number);
 }
 /**
@@ -747,6 +800,10 @@ export class WalletClient implements WalletClientInterface {
   reorderPrimaries(pubkeys: string[]): Promise<PrimariesPolicy>;
   setPrimariesThreshold(sats: number | null): Promise<PrimariesPolicy>;
   listAssets(): Promise<AssetUnit[]>;
+  canConvert(to: string | null): Promise<ConversionCheck>;
+  quoteConversion(input: { to: string | null }): Promise<ConversionReview>;
+  convert(review: ConversionReview): Promise<Conversion>;
+  getConversion(id: string): Promise<Conversion>;
   startWallet(): Promise<void>;
   refreshWallet(): Promise<void>;
   retrySetup(): Promise<void>;
@@ -758,8 +815,14 @@ export class DemoWalletClient implements WalletClientInterface {
   /**
    * `unit` previews a wallet that can hold assets: the ID of one of
    * DEMO_ASSETS, or null for bitcoin. Left out, the preview knows no assets.
+   * A switch goes through its phases by the clock `now`, in 20 seconds, and
+   * ends as `switchEnds` says, which is "done" if left out.
    */
-  constructor(options?: { unit?: string | null });
+  constructor(options?: {
+    unit?: string | null;
+    now?: () => number;
+    switchEnds?: "done" | "returned" | "closed" | "stuck" | "uncertain";
+  });
   readonly connection: Connection;
   readonly demo: boolean;
   selectWallet(id: string): void;
@@ -789,6 +852,10 @@ export class DemoWalletClient implements WalletClientInterface {
   reorderPrimaries(pubkeys: string[]): Promise<PrimariesPolicy>;
   setPrimariesThreshold(sats: number | null): Promise<PrimariesPolicy>;
   listAssets(): Promise<AssetUnit[]>;
+  canConvert(to: string | null): Promise<ConversionCheck>;
+  quoteConversion(input: { to: string | null }): Promise<ConversionReview>;
+  convert(review: ConversionReview): Promise<Conversion>;
+  getConversion(id: string): Promise<Conversion>;
   startWallet(): Promise<void>;
   refreshWallet(): Promise<void>;
   retrySetup(): Promise<void>;
@@ -810,7 +877,7 @@ export function formatSats(input: number): string;
 export function parseUnits(input: string, decimals: number | null): string;
 /** Units as an amount of their asset, with every decimal it has. */
 export function formatUnits(units: string, decimals: number | null): string;
-/** What a code of the asset part means, in one plain sentence. One that is not known gets a general sentence. */
+/** What a code of the asset part, or a phase of a switch, means in plain words. One that is not known gets a general sentence. */
 export function assetMessage(code: string): string;
 export function validatePrimaryUri(input: string): string;
 export function normalizeConnection(connection: Connection): Connection;

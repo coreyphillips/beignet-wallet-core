@@ -5,6 +5,10 @@ import { WalletClient, EmbeddedWalletClient, DEFAULT_PRIMARY_URI } from "../src/
 export const both = (name, run) => {
   for (const transport of ["host", "embedded"]) test(`${name} (${transport})`, (t) => run({ transport }, t));
 };
+/** Lets everything run that waits for nothing but its turn. */
+export const settle = async () => {
+  for (let i = 0; i < 20; i++) await new Promise(setImmediate);
+};
 export const without = (value, key) => Object.fromEntries(Object.entries(value).filter(([name]) => name !== key));
 
 export const NOW = 1788600000000;
@@ -63,6 +67,16 @@ export const holdsBitcoin = {
     send: { maxUnits: "0", reason: "NO_CHANNEL" }, receive: { maxUnits: "0", reason: "NO_CHANNEL" },
   }),
 };
+/** The module's price of a switch from bitcoin to the dollar. */
+export const quoted = (over) => ({
+  quoteId: SWITCH, gives: { sats: 300000 }, getsAbout: { assetId: DOLLAR, units: "178571" }, feeSats: 420,
+  keepsSats: 1000, receiveUnits: "90000", expiresAt: NOW + 120000, warnings: [], ...over,
+});
+/** What the module says of that switch by its ID. */
+export const status = (over) => ({
+  id: SWITCH, phase: "starting", gives: { sats: 300000 }, gets: { assetId: DOLLAR, units: "178500" }, feeSats: 415,
+  txid: null, confirmations: 0, needed: 3, held: false, reason: null, ...over,
+});
 const defaults = {
   "/api/config": { defaultNetwork: "mainnet", supportedNetworks: ["mainnet"], lfbwAvailable: true },
   "/api/wallets/wallet-1/activity": [],
@@ -97,7 +111,8 @@ export function assetWallet(routes = {}, options = {}) {
     const { pathname, searchParams } = new URL(url, "http://wallet");
     const path = pathname.replace(/^\/wallets\/[^/]+\/api/, "");
     const query = Object.fromEntries(searchParams);
-    calls.push({ method, path, query, body, headers });
+    const [, wallet] = pathname.match(/^\/wallets\/([^/]+)/) ?? [];
+    calls.push({ method, path, wallet, query, body, headers });
     if (path === "/api/wallets") return [record];
     if (path === "/api/wallets/wallet-1") return record;
     const value = answers[path] ?? refusal("NOT_FOUND", { module: false, status: 404, message: "No route" });
@@ -135,7 +150,7 @@ export function assetWallet(routes = {}, options = {}) {
       });
   // The in-process client takes no clock of its own.
   if (transport !== "host") client._now = () => clock.now;
-  return { client, calls, routes: answers, clock, asked: (path) => calls.filter((call) => call.path === path) };
+  return { client, calls, record, routes: answers, clock, asked: (path) => calls.filter((call) => call.path === path) };
 }
 
 /** What an app keeps between launches, through JSON as a real one does. */

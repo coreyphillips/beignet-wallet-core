@@ -23,8 +23,9 @@ const given = (key, value) => (value === null ? {} : { [key]: value });
 /** The rows of an answer: the answer itself, or its list by that name. */
 export const listOf = (value, key) => [value, value?.[key]].find(Array.isArray) ?? [];
 
-// One sentence for each code an app can meet. The module's own text is never
-// shown: it can hold what another node wrote.
+const NOT_MADE = "The switch was not made. Nothing was traded.";
+// One sentence for each code an app can meet and each phase of a switch. The
+// module's own text is never shown: it can hold what another node wrote.
 const MESSAGES = new Map([
   ["ASSETS_UNAVAILABLE", "This wallet cannot hold assets."],
   ["ASSETS_STARTING", "The wallet is still starting its assets. Try again in a minute."],
@@ -47,15 +48,41 @@ const MESSAGES = new Map([
   ["RECORDS_UNREADABLE", "This version cannot read the records of the wallet's channel."],
   ["CHANNEL_PAYMENTS_FULL", "Too many payments are on their way. Try again once one has ended."],
   ["OUTCOMES_UNDELIVERED", "The wallet has not taken in its last payments yet. Restart it if this stays."],
+  ["INVALID_PARAMS", "The wallet does not take this request. Nothing was done."],
+  ["QUOTE_EXPIRED", "That price has run out. Ask again."],
+  ["QUOTE_CHANGED", "The price has changed. Ask again."],
+  ["RATE_TOO_COARSE", "At this price that amount cannot be named exactly. Try another amount."],
   ["SWITCH_IN_PROGRESS", "A switch is already under way. Wait until it is done."],
+  ["SWITCH_NOTHING", "There is nothing in this wallet to switch."],
+  ["SWITCH_BELOW_RESERVE", "One side of the channel holds too little for a switch. Send or receive a payment first."],
+  ["SWITCH_BUSY", "The channel is busy right now. Try again in a minute."],
+  ["SWITCH_UNFIT", "This wallet's channel cannot be switched."],
+  ["SWITCH_RECORDS", "The records of this wallet do not add up, so it does not switch."],
+  ["SWITCH_PROOFS_TOO_BIG", "The history of this asset is too long for a switch."],
+  ["SWITCH_NOT_OFFERED", "Your primary node does not offer this switch."],
+  ["SWITCH_FEERATE", "The wallet cannot tell the network fee right now. Try again later."],
+  ["SWITCH_FAILED", NOT_MADE],
+  ["PRIMARY_SHORT", "Your primary node does not have enough for this switch."],
+  ["PRIMARY_DECLINED", "Your primary node declined the switch."],
+  ["BACKUP_MISSING", "This wallet has no backup, so it cannot switch to an asset."],
+  ["starting", "The switch is starting."],
+  ["agreeing", "Your wallet and your primary node are agreeing on the switch."],
+  ["confirming", "The switch is waiting for its transaction to confirm. You cannot send or receive until it is done."],
+  ["done", "The switch is done."],
+  ["returned", NOT_MADE],
+  ["cancelling", "The switch is being taken back. Wait until that is done."],
+  ["closed", "The channel closed before the switch was made. What it held comes back on chain."],
+  ["stuck", "The switch did not finish. Close the channel to get your money back."],
+  ["uncertain", "The result of the switch is not known yet. Check Activity before you switch again."],
   ["INSUFFICIENT_OUTBOUND", "This wallet cannot send that much."],
   ["INSUFFICIENT_INBOUND", "This wallet cannot receive that much right now."],
   ["CHANNEL_BITCOIN_SHORT", "This wallet has no bitcoin left to carry a payment. Receive one first."],
   ["PEER_CHANNEL_BITCOIN_SHORT", "Your primary node cannot pay you until you pay something."],
 ]);
-/** What a code means, in plain words. A code this package does not know gets one general sentence. */
+/** What a code or a phase means, in plain words. One this package does not know gets a general sentence. */
 export const assetMessage = (code) =>
   MESSAGES.get(code) ?? "The wallet could not do this with its assets. Try again later.";
+const UNREAD_WARNING = "There is a warning about this switch that this version cannot read.";
 
 export const WHOLE_UNITS_NOTE = "How many decimals your asset has is not known. Its amounts are in whole units.";
 
@@ -177,6 +204,13 @@ function readTarget(to) {
   const unit = readAsset(to);
   return unit && { unit, units: null };
 }
+export const switchId = (value) =>
+  typeof value === "string" && /^[A-Za-z0-9_-]{8,128}$/.test(value) ? value : null;
+/** How a switch stands: its phase, and why it is held or was not made where that is known. */
+function switchMessage(phase, held, reason) {
+  const why = held ? "CHANNEL_HELD" : SWITCH_STATUS.get(phase) === "failed" ? reason : null;
+  return [...new Set([MESSAGES.get(phase), MESSAGES.get(why)])].filter(Boolean).join(" ");
+}
 /**
  * A switch between bitcoin and an asset. A phase this package does not know is
  * one whose result is not known. The records of a wallet may not say which
@@ -184,10 +218,11 @@ function readTarget(to) {
  */
 export function readConversion(value) {
   if (!value || typeof value !== "object") return null;
-  const id = typeof value.id === "string" && /^[A-Za-z0-9_-]{8,128}$/.test(value.id) ? value.id : null;
+  const phase = SWITCH_STATUS.has(value.phase) ? value.phase : "uncertain";
   return {
-    ...given("id", id),
-    phase: SWITCH_STATUS.has(value.phase) ? value.phase : "uncertain",
+    ...given("id", switchId(value.id)),
+    phase,
+    message: switchMessage(phase, value.held === true, codeOrNull(value.reason)),
     gives: readSide(value.gives, value),
     gets: readSide(value.gets, value) ?? readTarget(value.to),
     ...given("feeSats", countOrNull(value.feeSats)),
@@ -199,6 +234,8 @@ export function readConversion(value) {
     ...given("at", countOrNull(value.at)),
   };
 }
+/** Whether a switch is under way, or may be. */
+export const isUnderWay = ({ phase }) => ["pending", "uncertain"].includes(SWITCH_STATUS.get(phase));
 /** A switch with the sides, the fee and the transaction a read leaves out, from what is known of the same one. */
 export function fillConversion(conversion, known) {
   if (!conversion.id || conversion.id !== known?.id) return conversion;
@@ -209,6 +246,49 @@ export function fillConversion(conversion, known) {
     gets: side("gets"),
     ...given("feeSats", conversion.feeSats ?? known.feeSats ?? null),
     ...given("txid", conversion.txid ?? known.txid ?? null),
+  };
+}
+/** Warnings about a switch, a code each. One that does not read is still a warning. */
+const readWarnings = (value) =>
+  listOf(value, "warnings").map((warning) => {
+    const code = codeOrNull(warning?.code ?? warning);
+    return {
+      code: code ?? "INVALID_RESPONSE",
+      message: MESSAGES.get(code) ?? UNREAD_WARNING,
+      ...given("count", countOrNull(warning?.count)),
+    };
+  });
+/** Whether a switch can be made, and what stops it. Null when the answer says neither yes nor no. */
+export function readCheck(value) {
+  if (typeof value?.can !== "boolean") return null;
+  const stopped = !value.can || value.reason != null;
+  const reason = codeOrNull(value.reason) ?? "INVALID_RESPONSE";
+  return {
+    can: !stopped,
+    ...(stopped ? { reason, message: assetMessage(reason), ...given("retryAt", countOrNull(value.retryAt)) } : {}),
+    warnings: readWarnings(value),
+  };
+}
+/**
+ * The price of a switch, as the review that starts it. Null when it is for
+ * another switch than one to `to`, or when a figure the user agrees to does
+ * not read.
+ */
+export function readQuote(value, to) {
+  const id = switchId(value?.quoteId);
+  const gives = readSide(value?.gives);
+  const getsAbout = readSide(value?.getsAbout);
+  const feeSats = countOrNull(value?.feeSats);
+  const expiresAt = countOrNull(value?.expiresAt);
+  const assetOf = (side) => side.unit?.assetId ?? null;
+  if ([id, amountOf(gives), amountOf(getsAbout), feeSats, expiresAt].includes(null)) return null;
+  if (assetOf(getsAbout) !== to || assetOf(gives) === to) return null;
+  return {
+    id, to, gives, getsAbout, feeSats,
+    ...given("keepsSats", countOrNull(value.keepsSats)),
+    ...given("receiveUnits", unitsOrNull(value.receiveUnits)),
+    expiresAt,
+    warnings: readWarnings(value),
   };
 }
 function switchTitle(status, gets) {
