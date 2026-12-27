@@ -175,6 +175,26 @@ both("units on chain are told apart from the balance, also once there is no chan
   assert.equal("assetsOnChain" in await assetWallet({}, options).client.snapshot(), false);
 });
 
+both("what is back on chain while the channel closes is not said to be outside the balance", async (options) => {
+  const { client } = assetWallet({ "/x/assets/state": state({
+    channel: { channelId: assetChannel.channelId, state: "closing", held: false, closing: true },
+    assetBalance: { totalUnits: "1000", availableUnits: "0", receivableUnits: "0", sendablePayments: null, onChainUnits: "950" },
+    onChain: { assets: [{ assetId: DOLLAR, units: "950" }], reason: null },
+    send: { maxUnits: "0", reason: "CHANNEL_CLOSING" }, receive: { maxUnits: "0", reason: "CHANNEL_CLOSING" },
+  }) }, options);
+  const { assetBalance, assetsOnChain, notes } = await client.snapshot();
+  assert.deepEqual([assetBalance.totalUnits, assetsOnChain[0].units], ["1000", "950"]);
+  assert.equal(notes.some((note) => /not in your balance/.test(note)), false);
+  assert.equal(notes.some((note) => /channel is closing/.test(note)), true);
+});
+
+both("another channel of units that closes is told of beside the balance", async (options) => {
+  for (const [othersClosing, tells] of [[1, true], [0, false], [undefined, false], ["1", false]]) {
+    const { notes } = await assetWallet({ "/x/assets/state": state({ othersClosing }) }, options).client.snapshot();
+    assert.equal(notes.some((note) => /^Another channel that held assets is closing/.test(note)), tells);
+  }
+});
+
 both("units on chain that cannot be read are not known, never none", async (options) => {
   for (const onChain of [{ assets: null, reason: "RECORDS_UNREADABLE" }, { assets: {} }, null, undefined])
     for (const over of [{}, { unit: null, assetBalance: null, send: { maxUnits: "0", reason: "NO_CHANNEL" } }]) {
@@ -523,11 +543,16 @@ both("a receipt the payer took back on chain fails, also when it was completed",
   const row = await only(wallet.client);
   assert.equal(row.status, "failed");
   assert.deepEqual(row.asset, { unit: asUnit(dollar), units: "1250", lost: true });
-  assert.deepEqual(store.rows(), []);
-  // It does not come back once both forget it.
-  wallet.routes["/x/assets/history"] = [];
+  // It stays failed while the module does not answer, after a relaunch, and once both forget it.
+  for (const history of [lost(), refusal("ASSETS_STARTING", { status: 503 }), []]) {
+    wallet.routes["/x/assets/history"] = history;
+    for (const { client } of [wallet, assetWallet({ ...wallet.routes }, { ...options, store })]) {
+      const { status, asset } = await only(client);
+      assert.deepEqual([status, asset], ["failed", row.asset]);
+    }
+  }
   wallet.routes["/payments"] = [];
-  assert.deepEqual((await wallet.client.snapshot()).activity, []);
+  assert.equal((await only(wallet.client)).status, "failed");
 });
 
 both("a saved request paid in units keeps them, and one whose units went back is not paid", async (options) => {
@@ -737,7 +762,7 @@ test("activity merged from plain lists reads the asset history too", () => {
     [`payment:${"cc".repeat(32)}`, 900, 2],
   ]);
   assert.equal("asset" in rows[2], false);
-  assert.equal(mergeActivity({ assetHistory: { history: [sent()] } }, NOW)[0].asset.units, "1250");
+  assert.equal(mergeActivity({ assetHistory: { rows: [sent()], next: null } }, NOW)[0].asset.units, "1250");
 });
 
 // The list to choose from.
@@ -750,6 +775,9 @@ both("the assets to choose from come cleaned, each with a short ID of its own", 
       { assetId: "c3".repeat(32), name: "Sats", ticker: "BTC", decimals: 8 },
       { assetId: "d4".repeat(32), name: "\u{FF22}\u{FF34}\u{FF23}", ticker: "\u{20BF}", decimals: 13 },
       { assetId: "e5".repeat(32).toUpperCase(), name: "N".repeat(70), ticker: "", decimals: "2", source: 7 },
+      // A ticker stands right after an amount, and a word for bitcoin is one in any dress.
+      { assetId: "a7".repeat(32), name: "B.T.C.", ticker: ",000 USD", decimals: 0 },
+      { assetId: "b8".repeat(32), name: "BTC\u{301}", ticker: "\u{5D0}000", decimals: 0 },
       // The first version of the module lists IDs alone.
       "f6".repeat(32),
       dollar, null, {}, "f6", { name: "No ID" },
@@ -764,6 +792,8 @@ both("the assets to choose from come cleaned, each with a short ID of its own", 
     asUnit({ assetId: id("c3"), name: null, ticker: null, decimals: 8, source: null }),
     asUnit({ assetId: id("d4"), name: null, ticker: null, decimals: null, source: null }),
     asUnit({ assetId: id("e5"), name: "N".repeat(64), ticker: null, decimals: null, source: null }),
+    asUnit({ assetId: id("a7"), name: null, ticker: null, decimals: 0, source: null }),
+    asUnit({ assetId: id("b8"), name: null, ticker: null, decimals: 0, source: null }),
     asUnit({ assetId: id("f6"), name: null, ticker: null, decimals: null, source: null }),
   ]);
   assert.equal(list[0].shortId, "a1a1a1\u{2026}a1a1a1");

@@ -106,7 +106,7 @@ export interface AssetBalance {
   receivableUnits: string | null;
   /** How many more payments the channel's own bitcoin carries. */
   sendablePayments: number | null;
-  /** Units outside the channel, not in the total. They cannot be paid with. */
+  /** Units of it on chain, which cannot be paid with. While the channel closes they can be in the total too. */
   onChainUnits: string | null;
 }
 export interface AssetLimit {
@@ -316,7 +316,7 @@ export interface WalletSnapshot {
   assetBalance?: AssetBalance | null;
   assetSend?: AssetLimit;
   assetReceive?: AssetLimit;
-  /** Units outside any channel, of any asset, also once the wallet holds bitcoin. Null is not known, absent is none. */
+  /** Units on chain, of any asset, also once the wallet holds bitcoin. Never add them to a closing channel's balance. Null is not known, absent is none. */
   assetsOnChain?: { unit: AssetUnit; units: string | null }[] | null;
   /** Why the asset part could not be read, in this package's words. */
   assetError?: { code: string; message: string };

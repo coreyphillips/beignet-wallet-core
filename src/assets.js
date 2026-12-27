@@ -57,14 +57,20 @@ const MESSAGES = new Map([
 export const assetMessage = (code) =>
   MESSAGES.get(code) ?? "The wallet could not do this with its assets. Try again later.";
 
-export const WHOLE_UNITS_NOTE = "Your asset does not say how many decimals it has. Its amounts are in whole units.";
+export const WHOLE_UNITS_NOTE = "How many decimals your asset has is not known. Its amounts are in whole units.";
 
 // An asset that calls itself one of these would have its amounts read as bitcoin.
 const BITCOIN_WORDS = new Set(["btc", "xbt", "bitcoin", "bitcoins", "sat", "sats", "satoshi", "satoshis",
   "msat", "msats", "\u{20BF}"]);
 const assetText = (value, max) => {
   const cleaned = cleanText(value, max);
-  return cleaned && !BITCOIN_WORDS.has(cleaned.normalize("NFKC").toLowerCase()) ? cleaned : null;
+  const word = cleaned.normalize("NFKD").toLowerCase().replace(/[^\p{L}\u20BF]/gu, "");
+  return cleaned && !BITCOIN_WORDS.has(word) ? cleaned : null;
+};
+// A ticker stands right after an amount, where a digit or a separator would read as more of it.
+const tickerText = (value) => {
+  const ticker = assetText(value, 16);
+  return ticker && /^[A-Za-z]/.test(ticker) ? ticker : null;
 };
 /** An asset by its ID, alone or with what it is called. Null without an ID. */
 export function readAsset(value) {
@@ -75,7 +81,7 @@ export function readAsset(value) {
     assetId,
     shortId: `${assetId.slice(0, 6)}\u{2026}${assetId.slice(-6)}`,
     name: assetText(from.name, 64),
-    ticker: assetText(from.ticker, 16),
+    ticker: tickerText(from.ticker),
     decimals: countOrNull(from.decimals) !== null && from.decimals <= MAX_DECIMALS ? from.decimals : null,
     source: cleanText(from.source, 32) || null,
   };
@@ -88,7 +94,8 @@ export const fillAsset = (unit, known) =>
         name: unit.name ?? known.name,
         ticker: unit.ticker ?? known.ticker,
         decimals: unit.decimals ?? known.decimals,
-        source: unit.source ?? known.source,
+        // It says who the name is from, so it goes with the name.
+        source: unit.name === null && known.name !== null ? known.source : unit.source ?? known.source,
       }
     : unit;
 
@@ -116,6 +123,7 @@ export function readState(value) {
           .filter((part) => part.unit !== "unknown" && part.units !== "0")
       : null,
     conversion: value.conversion == null ? null : readConversion(value.conversion) ?? undefined,
+    ...given("othersClosing", countOrNull(value.othersClosing)),
   };
   // A wallet without a channel has no unit yet and can send nothing. One that
   // cannot say what it can send has a channel the module does not make out.
@@ -276,7 +284,7 @@ function paymentRow(entry, hash, engine) {
  */
 export function mergeAssetHistory(rows, history) {
   const seen = new Set();
-  const entries = listOf(history, "history")
+  const entries = listOf(history, "rows")
     .filter((entry) => countOrNull(entry?.at) > 0)
     .sort((a, b) => b.at - a.at);
   for (const entry of entries) {
@@ -308,9 +316,11 @@ const told = (part) => (!part ? 0 : part.unit === "unknown" ? 1 : part.units ===
 export function keepAsset(row, previous) {
   if (told(row.asset) >= told(previous?.asset)) return row;
   const { amountSats, feeSats, feeKnown } = previous;
+  const lost = row.asset?.lost || previous.asset.lost;
   return {
     ...row, amountSats, feeSats, feeKnown,
-    asset: { ...previous.asset, ...(row.asset?.lost ? { lost: true } : {}) },
+    ...(lost ? { status: "failed" } : {}),
+    asset: { ...previous.asset, ...(lost ? { lost: true } : {}) },
   };
 }
 /** Remembers what is said of an asset, as far as nothing was known yet. */

@@ -32,7 +32,7 @@ test("a typed amount is read exactly, whatever its size", () => {
 
 test("an amount that is not one, has too many decimals or is too large is refused", () => {
   const digits = "\u{661}\u{662}";
-  for (const text of ["", " ", ".", ",", "-1", "+1", "1e3", "0x10", "1,5", "12,34", "1,2345", ",123", "1,234,56",
+  for (const text of ["", " ", ".", ",", "-1", "+1", "1e3", "0x10", "1,5", "12,34", "1,2345", ",123", "1,234,56", "0,500", "00,500", "0,500.5",
     "1 000", "1_000", "1.2.3", "1.5,000", "$5", "NaN", digits, 12.5, 12, 12n, null, undefined, {}, ["1"]])
     assert.throws(() => parseUnits(text, 2), refusedWith("INVALID_AMOUNT"), String(text));
   for (const [text, decimals] of [["1.234", 2], ["1.230", 2], ["1.5", 0], ["1.5", null], ["0.0000000000001", 12]])

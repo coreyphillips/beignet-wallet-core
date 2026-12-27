@@ -148,7 +148,7 @@ const placesOf = (decimals) => {
 export function parseUnits(input, decimals) {
   const places = placesOf(decimals);
   const [, whole = "", part = ""] =
-    (typeof input === "string" && /^(\d+|\d{1,3}(?:,\d{3})+)?(?:\.(\d*))?$/.exec(input.trim())) || [];
+    (typeof input === "string" && /^(\d+|[1-9]\d{0,2}(?:,\d{3})+)?(?:\.(\d*))?$/.exec(input.trim())) || [];
   requires(whole || part, "Enter an amount.", "INVALID_AMOUNT");
   requires(
     part.length <= places,
@@ -952,7 +952,8 @@ function ledgerRow(raw) {
     let drain;
     try { if (raw.drain) drain = drainRecord(raw.drain); }
     catch { /* Invalid optional progress cannot remove completed history. */ }
-    if ((!drain && raw.status !== "completed") || !ACTIVITY_KINDS.has(raw.kind)) return null;
+    const lost = takenBack(raw);
+    if ((!drain && !lost && raw.status !== "completed") || !ACTIVITY_KINDS.has(raw.kind)) return null;
     const id = boundedText(raw.id, 256);
     const reference = boundedText(raw.reference, 256);
     if (!id || !reference) return null;
@@ -966,7 +967,7 @@ function ledgerRow(raw) {
       feeSats: integerField(raw.feeSats ?? 0, "activity fee"),
       feeKnown: raw.feeKnown === true,
       feeEstimated: raw.feeEstimated === true,
-      status: drain ? (raw.status === "uncertain" ? "uncertain" : drainStatus(drain.phase)) : "completed",
+      status: drain ? (raw.status === "uncertain" ? "uncertain" : drainStatus(drain.phase)) : lost ? "failed" : "completed",
       timestamp: raw.timestamp,
       reference,
     };
@@ -982,7 +983,7 @@ function ledgerRow(raw) {
     if (receiveRequest) row.receiveRequest = receiveRequest;
     const receiveStatus = ledgerReceiveStatus(raw.receiveStatus);
     if (receiveStatus) row.receiveStatus = receiveStatus;
-    if (raw.asset !== undefined) row.asset = readAssetPart(raw.asset);
+    if (raw.asset !== undefined) row.asset = { ...readAssetPart(raw.asset), ...(lost ? { lost: true } : {}) };
     const conversion = readConversion(raw.conversion);
     if (conversion?.id) row.conversion = conversion;
     return row;
@@ -990,6 +991,9 @@ function ledgerRow(raw) {
     return null;
   }
 }
+
+/** Units their payer took back on chain. The wallet remembers that as it does a completed row. */
+const takenBack = (row) => row.status === "failed" && row.asset?.lost === true;
 
 /** What the wallet knew of a row and a read leaves out: exact pay-all amounts, drain progress, an asset, a switch. */
 const keepKnown = (row, previous) =>
@@ -1512,7 +1516,7 @@ export class WalletClient {
     for (const row of rows) {
       // A dropped composite is no longer a completed payment. Kept, its
       // completed row would come back once the engine stops listing it.
-      if (overturns(row)) {
+      if (overturns(row) && !takenBack(row)) {
         for (const [id, saved] of ledger)
           if (id === row.id || saved.reference === row.reference) {
             ledger.delete(id);
@@ -1520,7 +1524,7 @@ export class WalletClient {
           }
         continue;
       }
-      if (row.status !== "completed" && !row.drain) continue;
+      if (row.status !== "completed" && !row.drain && !takenBack(row)) continue;
       const { receiveStatusUnavailable, ...read } = row;
       let final = keepKnown(read, ledger.get(row.id));
       // Replace a locally submitted row with its engine identity. Otherwise
@@ -2262,9 +2266,13 @@ export class WalletClient {
     else if (assets?.unit?.decimals === null)
       notes.push(WHOLE_UNITS_NOTE);
     if (assets?.assetsOnChain)
-      notes.push("Some of your assets are on chain, outside your channel. They are not in your balance.");
+      notes.push(assets.assetSend?.reason === "CHANNEL_CLOSING"
+        ? "Your channel is closing. What is back on chain already can still be counted in your balance."
+        : "Some of your assets are on chain, outside your channel. They are not in your balance.");
     else if (assets?.assetsOnChain === null && !assets.assetError)
       notes.push("What you have of assets on chain is not known right now.");
+    if (assets && this._assetState?.othersClosing)
+      notes.push("Another channel that held assets is closing. What comes back from it is not in your balance.");
     for (const saved of [...ledger.values()].filter(row => row.drain && row.status === "uncertain")) {
       try {
         const progress = drainRecord(await this._request(`/wallets/${encodeURIComponent(walletId)}/api/drain?requestId=${encodeURIComponent(saved.drain.requestId)}`));
