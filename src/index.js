@@ -11,9 +11,26 @@ import {
   retainedKeys,
   arrivingFundsNote,
   channelizeNote,
+  unconfirmedNote,
   INBOUND_HEADROOM_SATS,
   REVERT_NOTE_MS,
 } from "./lfbw.js";
+import {
+  cancelledDepositRow,
+  cancelledDeposits,
+  fundingHoldNote,
+  heldBackMessage,
+  heldDrainMessage,
+  heldReceiveMessage,
+  heldSendMessage,
+  heldUnpayableMessage,
+  holdState,
+  isCancelledDeposit,
+  isSameDeposit,
+  onHold,
+  readFundingHold,
+  settleDeposit,
+} from "./funding-hold.js";
 import {
   DIRECT_FUNDING_FEE_HEADROOM_SATS,
   DIRECT_FUNDING_REFUSAL_CODES,
@@ -246,7 +263,7 @@ function payAllRecord(value) {
   return Object.fromEntries(Object.entries(fields).map(([key, value]) => [key, value.toString()]));
 }
 function keptBalance(all, debitSats) {
-  const channels = bitcoinChannels(all);
+  const channels = bitcoinChannels(all).filter((channel) => !onHold(channel));
   const localSats = channels.reduce(
     (sum, channel) => sum + integerField(channel.localBalanceSats, "channel balance"), 0,
   );
@@ -264,6 +281,9 @@ function keepPayAll(row, previous) {
       feeSats: previous.feeSats, feeKnown: previous.feeKnown, feeEstimated: previous.feeEstimated }
     : row;
 }
+/** Whether an invoice names a way to its payee through `peer`. */
+const leadsThrough = (hints, peer) =>
+  !!peer && (hints ?? []).flat().some((hop) => text(hop?.pubkey).toLowerCase() === peer.toLowerCase());
 const peerConnected = (peer) =>
   peer.connected || peer.state === "connected" || peer.state === "ready";
 // A send needs a primary to be connected: the one primary, or with ranked
@@ -577,6 +597,8 @@ function directFundingReceipts(value) {
       status: entry.status,
       amountSats: Number.isSafeInteger(amount) ? amount : null,
       paidAt: Number.isSafeInteger(entry.paidAt) && entry.paidAt > 0 ? entry.paidAt : null,
+      // A host's own word: the deposit can no longer confirm.
+      ...(entry.cancelled === true ? { cancelled: true } : {}),
     });
   }
   return receipts;
@@ -670,10 +692,10 @@ function fundingLocked(channels, txid) {
  * recorded no amount for (one paid before it kept them) is not shown, and so
  * never saved, as a payment of 0.
  */
-function directFundingStatus(request, receipts, channels) {
+function directFundingStatus(request, receipts, channels, cancelled) {
   const receiptHash = fundingReceiptHash(request);
   const receipt = receiptHash ? receipts?.get(receiptHash) : undefined;
-  if (receipt?.status !== "PAID") return null;
+  if (receipt?.status !== "PAID" || cancelled?.has(receipt.fundingTxid)) return null;
   let amount = receipt.amountSats;
   if (amount == null) {
     try {
@@ -994,7 +1016,8 @@ function ledgerRow(raw) {
     try { if (raw.drain) drain = drainRecord(raw.drain); }
     catch { /* Invalid optional progress cannot remove completed history. */ }
     const lost = takenBack(raw);
-    if ((!drain && !lost && raw.status !== "completed") || !ACTIVITY_KINDS.has(raw.kind)) return null;
+    const cancelled = isCancelledDeposit(raw);
+    if ((!drain && !lost && !cancelled && raw.status !== "completed") || !ACTIVITY_KINDS.has(raw.kind)) return null;
     const id = boundedText(raw.id, 256);
     const reference = boundedText(raw.reference, 256);
     if (!id || !reference) return null;
@@ -1008,7 +1031,7 @@ function ledgerRow(raw) {
       feeSats: integerField(raw.feeSats ?? 0, "activity fee"),
       feeKnown: raw.feeKnown === true,
       feeEstimated: raw.feeEstimated === true,
-      status: drain ? (raw.status === "uncertain" ? "uncertain" : drainStatus(drain.phase)) : lost ? "failed" : "completed",
+      status: drain ? (raw.status === "uncertain" ? "uncertain" : drainStatus(drain.phase)) : lost || cancelled ? "failed" : "completed",
       timestamp: raw.timestamp,
       reference,
     };
@@ -1024,6 +1047,10 @@ function ledgerRow(raw) {
     if (receiveRequest) row.receiveRequest = receiveRequest;
     const receiveStatus = ledgerReceiveStatus(raw.receiveStatus);
     if (receiveStatus) row.receiveStatus = receiveStatus;
+    if (cancelled) {
+      row.dropped = true;
+      if (!isCancelledDeposit(row)) return null;
+    }
     if (raw.asset !== undefined) row.asset = { ...readAssetPart(raw.asset), ...(lost ? { lost: true } : {}) };
     const conversion = readConversion(raw.conversion);
     if (conversion?.id) row.conversion = conversion;
@@ -1684,15 +1711,16 @@ export class WalletClient {
           }
         continue;
       }
-      if (row.status !== "completed" && !row.drain && !takenBack(row)) continue;
+      if (row.status !== "completed" && !row.drain && !takenBack(row) && !isCancelledDeposit(row)) continue;
       const { receiveStatusUnavailable, ...read } = row;
       let final = keepKnown(read, ledger.get(row.id));
       // Replace a locally submitted row with its engine identity. Otherwise
       // pruning that engine read would restore both copies of the payment.
+      // So with a deposit: its last row is the one to remember.
       for (const [id, saved] of ledger) {
         if (id !== row.id && (saved.reference === row.reference ||
           (final.conversion?.txid && final.conversion.txid === saved.txid) ||
-          final.drain?.txids.includes(saved.txid))) {
+          final.drain?.txids.includes(saved.txid) || isSameDeposit(final, saved))) {
           final = keepPayAll(final, saved);
           ledger.delete(id);
           changed = true;
@@ -2599,13 +2627,17 @@ export class WalletClient {
       info.erroredBalanceSats ?? 0,
       "funds needing attention",
     );
+    // Out of the Lightning balance, and neither to be sent nor on its way.
+    const heldSats = integerField(balance.conflictedSats ?? 0, "balance on hold");
+    const hold = readFundingHold({ channels: inBitcoin, balance, receipts: fundingReceipts });
     const totalSats =
       balance.lightning +
       balance.onchain +
       openingSats +
       splicingSats +
       closingSats +
-      erroredSats;
+      erroredSats +
+      heldSats;
     const pendingSats =
       balance.onchain + openingSats + splicingSats + closingSats + erroredSats;
     // What the pending figure is made of, so an app can tell money coming
@@ -2630,10 +2662,7 @@ export class WalletClient {
       notes.push("Wallet setup is not finished. Check Settings.");
     const apart = rec.assets === true ? status.unconfirmed + status.confirmedOnchain : 0;
     if (apart > 0) notes.push(onChainNote(apart, !channels.every(isClosed)));
-    else if (status.unconfirmed > 0)
-      notes.push(
-        `${formatSats(status.unconfirmed)} sats arriving. Available after confirmation.`,
-      );
+    else if (status.unconfirmed > 0) notes.push(unconfirmedNote(status));
     // Confirmed on-chain funds say what the wallet is doing with them, from its
     // last channelize decision, so a refused or waiting move is never dressed
     // up as progress.
@@ -2654,7 +2683,8 @@ export class WalletClient {
     // Nothing of the wallet's is lost either way, and the wallet says so
     // rather than letting a vanished pending amount go unexplained.
     const splice = rec.lfbw.lastSplice || null;
-    if (splice?.state === "conflicted")
+    if (hold) notes.push(fundingHoldNote(hold));
+    else if (splice?.state === "conflicted")
       notes.push(
         "A payer's funding was spent elsewhere. Your balance is being restored. Nothing of yours is lost.",
       );
@@ -2678,7 +2708,7 @@ export class WalletClient {
     // such funds as ordinary spendable balance, with nothing to say the channel
     // itself was still only a mempool promise.
     const unconfirmedFunding = status.channels
-      .filter((c) => c.fundingConfirmed === false)
+      .filter((c) => c.fundingConfirmed === false && !onHold(c))
       .reduce((sum, c) => sum + (c.localBalanceSats || 0), 0);
     if (unconfirmedFunding > 0)
       notes.push(
@@ -2800,12 +2830,14 @@ export class WalletClient {
     restored.rows = restored.rows.filter((row) => row.drain || !row.txid || !journalTxids.has(row.txid) || journal.some((entry) => entry.id === row.id));
     learnAssets(restored.rows, this._knownAssets);
     nameAssets(restored.rows, this._knownAssets);
+    const cancelled = cancelledDeposits({ channels: inBitcoin, receipts: fundingReceipts, rows: ledger.values() });
+    for (const row of restored.rows) settleDeposit(row, cancelled);
     activity = await this._reconcileReceiveActivity({
       activity: restored.rows,
       savedRequests,
       payments,
       invoices,
-      fundings: { receipts: fundingReceipts, channels },
+      fundings: { receipts: fundingReceipts, channels, cancelled },
       notes,
     });
     this._assertEpoch(epoch);
@@ -2819,7 +2851,8 @@ export class WalletClient {
           (other) =>
             !restored.kept.has(other) &&
             ((row.txid && other.txid === row.txid) ||
-              (row.paymentHash && other.paymentHash === row.paymentHash)),
+              (row.paymentHash && other.paymentHash === row.paymentHash) ||
+              isSameDeposit(row, other)),
         ),
     );
     if (assets) {
@@ -2851,6 +2884,7 @@ export class WalletClient {
           `${this.connection.walletId}:${payment.paymentHash}`,
         );
     const wallet = publicWallet(rec);
+    if (hold) delete wallet.lfbw?.lastSplice;
     const candidates = inBitcoin.filter(channel => channel.forceCloseAvailable === true);
     const forceCloseChannelId = candidates.length === 1 ? candidates[0].channelId : undefined;
     const reservations = channels.flatMap((channel) => {
@@ -2884,6 +2918,7 @@ export class WalletClient {
         availableSats: integerField(status.canSend, "available balance"),
         pendingSats: integerField(pendingSats, "pending balance"),
         pending,
+        ...(heldSats > 0 ? { heldSats } : {}),
         receivableSats: integerField(status.canReceive, "receivable balance"),
         ...(reportedReservations ? {
           reservedInboundSats: reservations.reduce((sum, r) => sum + r.reservedInboundSats, 0),
@@ -2894,6 +2929,7 @@ export class WalletClient {
           : {}),
       },
       activity: rows,
+      ...(hold ? { fundingHold: hold } : {}),
       ...(typeof forceCloseChannelId === "string" && /^[a-f0-9]{64}$/.test(forceCloseChannelId)
         ? { forceCloseChannelId } : {}),
       ...(reportedReservations ? { offlineReservations: reservations } : {}),
@@ -2966,6 +3002,27 @@ export class WalletClient {
       return null;
     }
   }
+  /** The hold, where a refusal or a review has to name it. Null for none, or when it cannot be read. */
+  async _fundingHold(known) {
+    try {
+      const channels = bitcoinChannels(known ?? await this._get("/channels"));
+      if (!channels.some(onHold)) return null;
+      const [balance, receipts] = await Promise.all([this._get("/balance"), this._directFundingReceived()]);
+      return readFundingHold({ channels, balance, receipts });
+    } catch {
+      return null;
+    }
+  }
+  /**
+   * Refuses a payment that would go out if the money on hold were free, with
+   * that as the reason. Where nothing can be sent it is the reason for any
+   * amount: money on chain does not move in while the channel is on hold.
+   */
+  async _refuseOnHold(neededSats, sendableSats, { channels, feesIncluded } = {}) {
+    const hold = await this._fundingHold(channels);
+    if (hold && (!(sendableSats > 0) || (hold.sats > 0 && neededSats <= sendableSats + hold.sats)))
+      throw new WalletError(heldSendMessage(hold, sendableSats, { feesIncluded }), "FUNDS_HELD");
+  }
   async quoteMax({ request, feeRate } = {}) {
     const review = await this._prepareSend({ request, max: true, feeRate }, false);
     return { amountSats: review.amountSats, keptSats: review.keptSats, keptReason: review.keptReason };
@@ -2987,7 +3044,10 @@ export class WalletClient {
       (typeof forceCloseChannelId === "string" && /^[a-f0-9]{64}$/.test(forceCloseChannelId)),
       "Select a channel to force close.", "INVALID_PARAMS");
     const mode = forceCloseChannelId === undefined ? {} : { forceCloseChannelId };
-    const progress = drainRecord(await this._post("/drain/quote", { requestId, address: parsed.address, ...mode }, true));
+    const progress = drainRecord(await this._post("/drain/quote", { requestId, address: parsed.address, ...mode }, true).catch(async (error) => {
+      const hold = ["DRAIN_BUSY", "DRAIN_UNAVAILABLE"].includes(error?.code) ? await this._fundingHold() : null;
+      throw hold ? new WalletError(heldDrainMessage(hold), "FUNDS_HELD") : error;
+    }));
     this._assertEpoch(epoch);
     requires(progress.forceClose?.channelId === forceCloseChannelId &&
       progress.requestId === requestId && progress.phase === "review" && progress.address === parsed.address && progress.expiresAt > this._now(),
@@ -3163,6 +3223,11 @@ export class WalletClient {
     let rated;
     let channelSend;
     let expiresAt = this._now() + 60000;
+    // A payment of everything leaves out what is on hold, and says so.
+    const warnHeldBack = async (channels) => {
+      const hold = await this._fundingHold(channels);
+      if (hold?.sats > 0) warnings.push(heldBackMessage(hold));
+    };
     if (target.kind === "bolt11") {
       const decoded = await this._post(
         "/invoice/decode",
@@ -3215,6 +3280,7 @@ export class WalletClient {
       ]);
       const sendable = integerField(liquidity.maxSendableSats ?? liquidity.sendableSats, "available balance");
       const refuseShortfall = async (needed) => {
+        await this._refuseOnHold(needed, sendable, { feesIncluded: true });
         const keys = primaryKeys(rec.lfbw);
         requires(
           keys.length === 0 ||
@@ -3234,6 +3300,7 @@ export class WalletClient {
         );
       };
       if (max) {
+        if (!(sendable > 0)) await this._refuseOnHold(0, 0);
         requirePrimary(rec, peers);
         requires(sendable > 0, "There is no available balance to send.", "INSUFFICIENT_FUNDS");
         const prior = asksFirst ? paidBefore : await this._checkLightningPaymentHash(paymentHash);
@@ -3266,6 +3333,7 @@ export class WalletClient {
           minRecipientSats: amount, maxFeeSats: feeSats,
           debitSats: msatCeil(debit), debitMsat: debit.toString(), maxFeeMsat: cap.toString(),
         };
+        await warnHeldBack(channels);
         path = "/invoice/pay-all";
         body = { bolt11: target.invoice, debitMsat: debit.toString(), maxFeeMsat: cap.toString() };
       } else {
@@ -3369,6 +3437,7 @@ export class WalletClient {
       const home =
         homeChannel(channels, keys) ??
         (Array.isArray(rec.lfbw.primaries) ? homeChannel(channels, retainedKeys(rec.lfbw)) : null);
+      if (!home) await this._refuseOnHold(amount ?? 0, 0, { channels });
       requires(
         home,
         "Your wallet is still getting ready to send to a Bitcoin address. Wait for its funds to become available.",
@@ -3404,6 +3473,7 @@ export class WalletClient {
         requirePrimary(rec, await this._get("/peers"));
         amount = positiveSats(quote.maxAmountSats);
         maxDetails = { max: true, ...keptBalance([home], amount + feeSats) };
+        await warnHeldBack(channels);
       }
       let plan = null;
       if (!(amount <= integerField(quote.maxAmountSats, "send limit"))) {
@@ -3412,6 +3482,7 @@ export class WalletClient {
         // (coreyphillips/beignet#1922); otherwise the refusal stands as before.
         plan = max ? null : await this._channelSendPlan({ destination, amount, feeratePerkw, channels });
         if (!plan) {
+          await this._refuseOnHold(amount, quote.maxAmountSats, { channels });
           const arriving = await this._arrivingFunds(
             amount,
             rec,
@@ -4191,6 +4262,7 @@ export class WalletClient {
     );
     let feeSats = 0;
     let feePolicy;
+    let channelHold = null;
     const warnings = [];
     if (plan.kind === "jit") {
       requires(
@@ -4207,10 +4279,14 @@ export class WalletClient {
       }
       if (PUBKEY_RE.test(text(quote?.lspPubkey))) steered = { peer: text(quote.lspPubkey).toLowerCase(), skipped: quote.skipped };
       else if (target) steered = { peer: target };
+      // A channel with that primary is made bigger where it has too little room.
+      // One that takes no payments is not, so the primary opens another.
+      if (!homeChannel(channels, steered?.peer ?? keys)) channelHold = holdState(bitcoinChannels(channels));
+      if (channelHold) warnings.push(heldReceiveMessage(channelHold));
       requires(
         quote.accepted === true && quote.withinCeilings === true,
-        quote.reason ||
-          "The primary node cannot provide capacity for this amount within your fee limit.",
+        [...warnings, quote.reason ||
+          "The primary node cannot provide capacity for this amount within your fee limit."].join(" "),
         "RECEIVE_UNAVAILABLE",
       );
       feeSats = integerField(
@@ -4269,6 +4345,7 @@ export class WalletClient {
       peer: steered?.peer,
       feePolicy,
       offlineQuote,
+      channelHold,
       ...(assets ? { assets } : {}),
       ...(previous?.walletId === this.connection.walletId && previous.plan === "offline" ? { preparedRequest: previous.preparedRequest } : {}),
     });
@@ -4413,6 +4490,10 @@ export class WalletClient {
       "The wallet returned inconsistent payment details. Do not share this request.",
       "INVALID_RESPONSE",
     );
+    // An engine that takes the channel on hold for one that receives leaves out
+    // the way to a new one, and then nobody can pay this.
+    requires(!held.channelHold || leadsThrough(decoded.routingHints, held.peer ?? held.rec.lfbw.primaryPubkey),
+      heldUnpayableMessage(held.channelHold), "RECEIVE_UNAVAILABLE");
     const invoiceExpiry =
       (Number(decoded.timestamp) + Number(decoded.expiry ?? 3600)) * 1000;
     requires(
@@ -4644,6 +4725,11 @@ export class WalletClient {
     // lookup of its own, and once completed it stays completed.
     for (const request of requests) {
       const previous = cache.get(request.paymentHash)?.status;
+      // A deposit that can no longer confirm did not pay it after all.
+      if (previous?.method === "direct-funding" && fundings.cancelled?.has(previous.fundingTxid)) {
+        cache.delete(request.paymentHash);
+        continue;
+      }
       if (previous?.phase === "completed") continue;
       const receiptHash = fundingReceiptHash(request);
       // A splice the payer undid by spending its coin elsewhere: the request
@@ -4660,6 +4746,7 @@ export class WalletClient {
         request,
         fundings.receipts,
         fundings.channels,
+        fundings.cancelled,
       );
       if (status) cache.set(request.paymentHash, { checkedAt: now, status });
     }
@@ -4753,7 +4840,7 @@ export class WalletClient {
     const replacements = new Map();
     const covered = new Map();
     for (const request of requests) {
-      const existing = activity.find(
+      let existing = activity.find(
         (row) => row.paymentHash === request.paymentHash,
       );
       // Self-pay/outgoing records remain separate; never relabel them as income.
@@ -4772,6 +4859,17 @@ export class WalletClient {
         (request.bitcoinTracking === "ambiguous" &&
           status?.method !== "lightning" &&
           status?.method !== "direct-funding");
+      // Nothing else paid it, so what is left to show is the cancelled deposit.
+      const deposit = received ? null : cancelledDepositRow({
+        request, known: existing, cancelled: fundings.cancelled, receipt: fundings.receipts?.get(fundingReceiptHash(request)),
+      });
+      if (deposit) {
+        replacements.set(request.paymentHash, { ...deposit, id: `payment:${request.paymentHash}`,
+          reference: request.paymentHash, paymentHash: request.paymentHash, address: request.address, receiveRequest: request });
+        continue;
+      }
+      // Something else did, and that row says nothing of the deposit.
+      if (existing && isCancelledDeposit(existing)) existing = undefined;
       // A receipt the wallet already showed as complete stays complete when
       // this read and its lookup show less: a lookup that failed or has not
       // run yet since a relaunch, or an engine that forgot the payment.
@@ -4838,11 +4936,19 @@ export class WalletClient {
       const shown = replacements.get(request.paymentHash);
       if (!shown || shown.receiveStatus?.method === "direct-funding") continue;
       const remembered = ledger?.get(`payment:${request.paymentHash}`);
+      const deposit = cancelledDepositRow({
+        request, known: remembered, cancelled: fundings.cancelled, receipt: fundings.receipts?.get(fundingReceiptHash(request)),
+      });
+      if (deposit) {
+        const id = `funding:${deposit.receiveStatus.fundingTxid}`;
+        if (!activity.some((row) => row.id === id)) extras.push({ ...deposit, id, reference: id });
+        continue;
+      }
       const funded =
         remembered?.receiveStatus?.method === "direct-funding" &&
         remembered.receiveStatus.phase === "completed"
           ? remembered.receiveStatus
-          : directFundingStatus(request, fundings.receipts, fundings.channels);
+          : directFundingStatus(request, fundings.receipts, fundings.channels, fundings.cancelled);
       if (funded?.phase !== "completed" || !funded.fundingTxid) continue;
       const id = `funding:${funded.fundingTxid}`;
       if (activity.some((row) => row.id === id)) continue;
@@ -5037,7 +5143,8 @@ export class WalletClient {
       const known = remembered.find(
         (entry) =>
           entry.receiveStatus?.method === "direct-funding" &&
-          entry.receiveStatus.phase === "completed",
+          entry.receiveStatus.phase === "completed" &&
+          !fundings?.cancelled?.has(entry.receiveStatus.fundingTxid),
       );
       if (known) return { ...known.receiveStatus, paymentHash };
       // What this wallet last showed: a read that fails keeps it, and one
@@ -5052,6 +5159,7 @@ export class WalletClient {
           request,
           fundings.receipts,
           fundings.channels,
+          fundings.cancelled,
         );
       } else if (cached?.phase !== "completed") {
         // A request settled some other way needs no read here. Otherwise the
@@ -5064,7 +5172,9 @@ export class WalletClient {
           const channels = await this._get("/channels").catch(() => null);
           this._assertEpoch(epoch);
           if (!channels && shown) return { ...shown, paymentHash };
-          funded = directFundingStatus(request, received, channels ?? []);
+          funded = directFundingStatus(request, received, channels ?? [], cancelledDeposits({
+            channels: channels ?? [], receipts: received, rows: this._ledgers.get(this.connection.walletId)?.values() ?? [],
+          }));
         }
       }
       if (funded) return funded;

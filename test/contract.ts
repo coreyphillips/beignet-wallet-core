@@ -13,6 +13,7 @@ import {
   type Conversion,
   type ConversionReview,
   type FeeRates,
+  type FundingHold,
   type Connection,
   type SendResult,
   type ReceiveStatus,
@@ -47,6 +48,9 @@ async function verifyContract(
   void backupPending;
   void (await client.createWallet({ network: "testnet", seedFrom: { walletId: snapshot.wallet.id, network: "mainnet" } }));
   const activity: Activity[] = snapshot.activity;
+  const hold: FundingHold | undefined = snapshot.fundingHold;
+  const heldSats: number = snapshot.balance.heldSats ?? 0;
+  void [heldSats, hold?.exit === "close" ? hold.channels[0]?.channelId : hold?.channels[0]?.blockedBy];
   const quote = await client.quoteReceive({
     amountSats: 1000,
     description: activity[0]?.description,
