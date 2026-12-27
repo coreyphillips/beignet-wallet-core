@@ -24,7 +24,7 @@ const plain = (message) => {
 };
 
 test("each code of paying and being paid has a plain sentence of its own", () => {
-  for (const code of CODES) plain(assetMessage(code));
+  for (const code of [...CODES, "PAYMENT_UNSUPPORTED link"]) plain(assetMessage(code));
   assert.equal(new Set(CODES.map(assetMessage)).size, CODES.length);
   // These say nothing a person could act on.
   for (const code of ["NOT_FOUND", "WALLET_ERROR"]) assert.equal(assetMessage(code), GENERAL);

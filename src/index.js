@@ -1466,8 +1466,10 @@ const OTHER_WAYS = new Set(["LNURL_UNSUPPORTED", "LIGHTNING_ADDRESS_UNSUPPORTED"
  */
 const requireInvoice = (parsed) => {
   const { kind, code } = parsed.lightning ?? parsed;
+  // A link can have an invoice in it that is left out here, as one for a part of a sat is.
+  const leftOut = parsed.warnings?.some((warning) => warning.code === "LN_PAYLOAD_UNPARSEABLE");
   requires(!OTHER_WAYS.has(code) && kind !== "bolt12" && kind !== "onchain",
-    assetMessage("PAYMENT_UNSUPPORTED"), "PAYMENT_UNSUPPORTED");
+    assetMessage(leftOut ? "PAYMENT_UNSUPPORTED link" : "PAYMENT_UNSUPPORTED"), "PAYMENT_UNSUPPORTED");
 };
 /** Whether a payment in units can still end, or end another way. */
 const isOpen = (phase) => ["pending", "uncertain"].includes(paymentStatus(phase));

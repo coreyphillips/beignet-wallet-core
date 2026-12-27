@@ -14,6 +14,10 @@ const RECORD = "/api/wallets/wallet-1";
 const ONLY_INVOICES = {
   name: "WalletError", code: "PAYMENT_UNSUPPORTED", message: "This wallet pays Lightning invoices only. Ask for an invoice instead.",
 };
+/** What a link says whose invoice does not read, or asks for a part of a sat, beside an address. */
+const NOT_IN_A_LINK = {
+  ...ONLY_INVOICES, message: "This wallet pays Lightning invoices only. If this link has one in it, paste that by itself, or ask for a new one.",
+};
 const OFFER = "lno1pqps7sjqpgtyzm3qv4uxzmtsd3jjqer9wd3hy6tsw35k7msjzfpy7nz5yqcnygrfdej82um5wf5k2uckyypwa3eyt44h6txtxquqh7lz5djge4afgfjn7k4rgrkuag0jsd5xvxg";
 const LNURL = "lnurl1dp68gurn8ghj7um9wfmxjcm99e3k7mf0v9cxj0m385ekvcenxc6r2c35xvukxefcv5mkvv34x5ekzd3ev56nyd3hxqurzepexejxxepnxscrvwfnv9nxzcn9xq6xyefhvgcxxcmyxymnserxfq5fns";
 const funding = () => encodeFundingEnvelope({ nodeId: PRIMARY, expiresAt: Date.now() + 600000, amountSats: 10000 });
@@ -47,9 +51,10 @@ both("what is not an invoice is refused before anything is asked, whatever the w
     set(wallet);
     const { client, calls } = wallet;
     for (const [kind, request] of Object.entries(OTHER_WAYS)) {
+      const refused = request.includes("?lightning=") || request.includes("&lightning=") ? NOT_IN_A_LINK : ONLY_INVOICES;
       for (const input of [{}, { amountSats: 5000 }, { amountUnits: "2500" }, { max: true }, { amountSats: 5000, feeRate: 3 }])
-        await assert.rejects(client.prepareSend({ request, ...input }), ONLY_INVOICES, `${kind}, holding ${holds}`);
-      await assert.rejects(client.quoteMax({ request }), ONLY_INVOICES);
+        await assert.rejects(client.prepareSend({ request, ...input }), refused, `${kind}, holding ${holds}`);
+      await assert.rejects(client.quoteMax({ request }), refused);
     }
     assert.deepEqual(new Set(calls.map(({ method, path }) => `${method} ${path}`)), new Set([`GET ${RECORD}`]));
   }

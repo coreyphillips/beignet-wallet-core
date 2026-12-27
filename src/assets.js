@@ -92,6 +92,7 @@ const MESSAGES = new Map([
   ["SPENDING_LIMIT", "This is over the spending limit of this wallet. Send less, or raise the limit."],
   ["PAYMENT_NOT_ADMITTED", "The channel did not take the payment just now. Nothing was sent. Try again in a minute."],
   ["PAYMENT_UNSUPPORTED", "This wallet pays Lightning invoices only. Ask for an invoice instead."],
+  ["PAYMENT_UNSUPPORTED link", "This wallet pays Lightning invoices only. If this link has one in it, paste that by itself, or ask for a new one."],
   ["NO_ROUTE", "No way to the recipient was found at a fair fee, and nothing was sent. Another try later may work."],
   ["OWN_INVOICE", "This invoice was made in this wallet, so it cannot be paid from here. Share it with whoever is to pay you."],
   ["PAYMENT_NOT_SENT", "The payment could not be made, and nothing was sent. If it fails again, pay this invoice from another wallet."],
