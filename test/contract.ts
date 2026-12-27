@@ -1,9 +1,15 @@
 import {
+  DEMO_ASSETS,
   DemoWalletClient,
   EmbeddedWalletClient,
   WalletClient,
+  assetMessage,
+  formatUnits,
+  parseUnits,
   type WalletClientInterface,
   type Activity,
+  type AssetUnit,
+  type Conversion,
   type FeeRates,
   type Connection,
   type SendResult,
@@ -20,6 +26,7 @@ const connection: Connection = {
 };
 const clients: WalletClientInterface[] = [
   new DemoWalletClient(),
+  new DemoWalletClient({ unit: DEMO_ASSETS[0]?.assetId ?? null }),
   new WalletClient(connection),
 ];
 async function verifyContract(
@@ -82,6 +89,29 @@ async function verifyContract(
   void (await client.reorderPrimaries(policy.primaries.map((p) => p.pubkey)));
   void (await client.setPrimariesThreshold(null));
   void (await client.removePrimary(policy.primaries[0]?.pubkey ?? ""));
+  const assets: AssetUnit[] = await client.listAssets();
+  const holdsAssets: true | undefined = snapshot.wallet.assets;
+  // An app that has narrowed the unit can show the amount and nothing less.
+  const { unit, assetBalance } = snapshot;
+  const shown: string =
+    unit == null
+      ? String(snapshot.balance.totalSats)
+      : unit === "unknown" || !assetBalance
+        ? "Not known"
+        : formatUnits(assetBalance.totalUnits, unit.decimals);
+  const stopped: string | undefined = snapshot.assetSend?.reason && assetMessage(snapshot.assetSend.reason);
+  const running: Conversion | null | undefined = snapshot.conversion;
+  const gave: number | null | undefined = running?.gives?.unit === null ? running.gives.sats : undefined;
+  const got: string | null | undefined = running?.gets?.unit ? running.gets.units : undefined;
+  const paid: string | null | undefined = activity[0]?.asset?.units;
+  const typed: string = parseUnits("12.50", assets[0]?.decimals ?? null);
+  void holdsAssets;
+  void shown;
+  void stopped;
+  void gave;
+  void got;
+  void paid;
+  void typed;
   return client.send(review);
 }
 const localClient: WalletClientInterface = new EmbeddedWalletClient({

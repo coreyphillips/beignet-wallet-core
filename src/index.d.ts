@@ -15,6 +15,8 @@ export interface WalletRecord {
   name: string;
   network: Network;
   status: string;
+  /** The wallet's engine has the asset module. Absent, it holds bitcoin only. */
+  assets?: true;
   lfbw?: {
     enabled: boolean;
     mode?: "external" | "internal";
@@ -80,6 +82,85 @@ export interface WalletRecord {
     };
   };
 }
+/** An asset as the wallet knows it. Only the ID says which one it is: two can share a name, a ticker and decimals. */
+export interface AssetUnit {
+  /** 64 lowercase hex characters. */
+  assetId: string;
+  /** The ID's first and last six characters, made here. Show it wherever an asset is chosen. */
+  shortId: string;
+  /** Cleaned text from outside. Null when there is none, or when it calls itself bitcoin. */
+  name: string | null;
+  ticker: string | null;
+  /** 0 to 12. Null when not known: the asset's amounts are then whole units. */
+  decimals: number | null;
+  /** Who says what the asset is called, as the module names it. */
+  source: string | null;
+}
+/**
+ * What the wallet's channel holds of its asset. Units are exact decimal strings
+ * up to 2^64-1 and must never pass through Number. Null is not known, never 0.
+ */
+export interface AssetBalance {
+  totalUnits: string;
+  availableUnits: string | null;
+  receivableUnits: string | null;
+  /** How many more payments the channel's own bitcoin carries. */
+  sendablePayments: number | null;
+  /** Units of it on chain, which cannot be paid with. While the channel closes they can be in the total too. */
+  onChainUnits: string | null;
+}
+export interface AssetLimit {
+  /** The most one payment can be, or null when not known. */
+  maxUnits: string | null;
+  /** The code of what stops it, for `assetMessage`. Absent when nothing does. */
+  reason?: string;
+}
+/** One side of a switch: whole sats, or units of an asset. An amount is null when not known. */
+export type ConversionSide =
+  | { unit: null; sats: number | null }
+  | { unit: AssetUnit; units: string | null };
+export type ConversionPhase =
+  | "starting"
+  | "agreeing"
+  | "confirming"
+  | "done"
+  /** The channel is back as it was. Nothing was traded. */
+  | "returned"
+  | "cancelling"
+  /** The old channel closed instead. Nothing was traded. */
+  | "closed"
+  /** Needs the owner. */
+  | "stuck"
+  /** It may or may not have started. */
+  | "uncertain";
+/** A switch of the wallet between bitcoin and an asset: one transaction, final after some confirmations. */
+export interface Conversion {
+  /** Missing when the wallet's records do not say which switch is under way. */
+  id?: string;
+  phase: ConversionPhase;
+  /** Null when not known. */
+  gives: ConversionSide | null;
+  gets: ConversionSide | null;
+  feeSats?: number;
+  txid?: string;
+  confirmations?: number;
+  /** The confirmations at which it is final. */
+  needed?: number;
+  /** The channel is held beside the switch, until the wallet has checked it. */
+  held?: true;
+  /** The code of what stopped it, for `assetMessage`. */
+  reason?: string;
+  at?: number;
+}
+/** What an asset payment moved. Kept for good, also once the wallet holds another unit. */
+export interface AssetPart {
+  /** "unknown" when the engine says that asset units moved and nobody says which. */
+  unit: AssetUnit | "unknown";
+  units: string | null;
+  feeUnits?: string;
+  /** The payer's node took the units back on chain. The payment has failed. */
+  lost?: true;
+}
 export interface Activity {
   id: string;
   kind: "sent" | "received" | "request" | "transfer";
@@ -109,6 +190,13 @@ export interface Activity {
   receiveStatusUnavailable?: boolean;
   /** An address paid out of several channels in one transaction: the engine's channel-send record behind this row. */
   channelSend?: { kind: "single" | "composite"; id: string; stage?: string };
+  /**
+   * The payment moved asset units, and this is its amount. `amountSats` is then
+   * what it was worth in bitcoin, 0 when nobody says.
+   */
+  asset?: AssetPart;
+  /** A switch of the wallet's unit, of kind `transfer`. `amountSats` is its bitcoin side. */
+  conversion?: Conversion;
 }
 /** Why one ranked primary did not take a steered receive. */
 export interface ReceiveSteerSkip {
@@ -217,6 +305,23 @@ export interface WalletSnapshot {
   primariesThresholdSat?: number | null;
   /** The primary a receive that names no peer would go to. */
   primariesReceiveTarget?: string | null;
+  /**
+   * What the wallet holds, when its record says `assets`: null for bitcoin, else
+   * the asset. "unknown" is an asset the read could not name. Every `*Sats`
+   * field stays bitcoin's, so `balance` is the wallet's balance only while this
+   * is null or absent.
+   */
+  unit?: AssetUnit | "unknown" | null;
+  /** The balance in that unit. Null is not known, with the reason in `assetError`: never show it as 0. */
+  assetBalance?: AssetBalance | null;
+  assetSend?: AssetLimit;
+  assetReceive?: AssetLimit;
+  /** Units on chain, of any asset, also once the wallet holds bitcoin. Never add them to a closing channel's balance. Null is not known, absent is none. */
+  assetsOnChain?: { unit: AssetUnit; units: string | null }[] | null;
+  /** Why the asset part could not be read, in this package's words. */
+  assetError?: { code: string; message: string };
+  /** The switch under way, or null for none. Absent when that is not known. */
+  conversion?: Conversion | null;
   notes: string[];
   updatedAt: number;
   demo: boolean;
@@ -580,6 +685,8 @@ export interface WalletClientInterface {
   removePrimary(pubkey: string): Promise<PrimariesPolicy>;
   reorderPrimaries(pubkeys: string[]): Promise<PrimariesPolicy>;
   setPrimariesThreshold(sats: number | null): Promise<PrimariesPolicy>;
+  /** The assets this wallet can switch to. Refused with ASSETS_UNAVAILABLE unless its record says `assets`. */
+  listAssets(): Promise<AssetUnit[]>;
   startWallet(): Promise<void>;
   refreshWallet(): Promise<void>;
   retrySetup(): Promise<void>;
@@ -639,13 +746,20 @@ export class WalletClient implements WalletClientInterface {
   removePrimary(pubkey: string): Promise<PrimariesPolicy>;
   reorderPrimaries(pubkeys: string[]): Promise<PrimariesPolicy>;
   setPrimariesThreshold(sats: number | null): Promise<PrimariesPolicy>;
+  listAssets(): Promise<AssetUnit[]>;
   startWallet(): Promise<void>;
   refreshWallet(): Promise<void>;
   retrySetup(): Promise<void>;
   diagnostics(): Promise<WalletDiagnostics>;
 }
+/** The preview's assets, made up. */
+export const DEMO_ASSETS: AssetUnit[];
 export class DemoWalletClient implements WalletClientInterface {
-  constructor();
+  /**
+   * `unit` previews a wallet that can hold assets: the ID of one of
+   * DEMO_ASSETS, or null for bitcoin. Left out, the preview knows no assets.
+   */
+  constructor(options?: { unit?: string | null });
   readonly connection: Connection;
   readonly demo: boolean;
   selectWallet(id: string): void;
@@ -674,6 +788,7 @@ export class DemoWalletClient implements WalletClientInterface {
   removePrimary(pubkey: string): Promise<PrimariesPolicy>;
   reorderPrimaries(pubkeys: string[]): Promise<PrimariesPolicy>;
   setPrimariesThreshold(sats: number | null): Promise<PrimariesPolicy>;
+  listAssets(): Promise<AssetUnit[]>;
   startWallet(): Promise<void>;
   refreshWallet(): Promise<void>;
   retrySetup(): Promise<void>;
@@ -687,6 +802,16 @@ export const LIGHTNING_FEE_HEADROOM_SATS: number;
 export const MAX_FEE_RATE: number;
 export function parseSats(input: string | number): number;
 export function formatSats(input: number): string;
+/**
+ * An amount of an asset as people type it, as the exact decimal string of its
+ * units. `decimals` is the asset's; null reads whole units. Refuses more
+ * decimals than that and anything over 2^64-1 with INVALID_AMOUNT.
+ */
+export function parseUnits(input: string, decimals: number | null): string;
+/** Units as an amount of their asset, with every decimal it has. */
+export function formatUnits(units: string, decimals: number | null): string;
+/** What a code of the asset part means, in one plain sentence. One that is not known gets a general sentence. */
+export function assetMessage(code: string): string;
 export function validatePrimaryUri(input: string): string;
 export function normalizeConnection(connection: Connection): Connection;
 export function btcStringToSats(
@@ -748,6 +873,8 @@ export function mergeActivity(
     transactions?: Array<Record<string, unknown>>;
     channels?: Array<Record<string, unknown>>;
     sentTxids?: string[];
+    /** The asset module's payments and switches. */
+    assetHistory?: Array<Record<string, unknown>>;
   },
   now?: number,
 ): Activity[];
