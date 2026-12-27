@@ -49,8 +49,10 @@ export class AssetModule {
     this.faults = {};
     this.late = [];
     this.count = 0;
+    /** Whether it says what time it is beside every time in an answer. Older ones do not. */
+    this.tellsTime = false;
     const route = (name, act) => async (body, query) => {
-      const run = () => act.call(this, body ?? query);
+      const run = () => this.timed(act.call(this, body ?? query));
       const fault = this.faults[name]?.shift();
       if (fault === "unsent") return lost();
       if (fault === "late") {
@@ -109,6 +111,14 @@ export class AssetModule {
     };
   }
 
+  /** An answer or a refusal with the module's own time beside the times in it. */
+  timed(answer) {
+    if (!this.tellsTime) return answer;
+    const { now } = this.clock;
+    const { refused } = answer;
+    if (refused) return refused.details?.retryAt ? { refused: { ...refused, details: { ...refused.details, now } } } : answer;
+    return answer.expiresAt || answer.rows ? { ...answer, now } : answer;
+  }
   /** An ID as the module gives them. */
   newId(start) {
     return numbered(++this.count, start);
