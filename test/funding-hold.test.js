@@ -68,10 +68,12 @@ const UNLIKELY = "It will probably not confirm, because its coins were spent els
 const HOLD = {
   state: "held", sats: 90000, cancelled: { kind: "deposit", sats: 60000 }, exit: "close",
   channels: [{ channelId: CHANNEL, state: "held", exit: "close", txid: DEPOSIT, conflictTxid: RIVAL }],
+  staysOnChain: true,
 };
 const CHECK = {
   state: "checking", sats: 150000, cancelled: { kind: "transfer" },
   channels: [{ channelId: CHANNEL, state: "checking", txid: DEPOSIT, conflictTxid: RIVAL, confirmations: 2 }],
+  staysOnChain: true,
 };
 
 both("a channel held after a cancelled deposit says what it holds, why, and that a close returns it", async (options) => {
@@ -123,6 +125,27 @@ for (const [why, blockedBy] of [
       "90,000 sats are on hold, because a deposit was cancelled before it confirmed. The wallet cannot close the channel safely right now.",
     ]);
   });
+
+for (const mark of ["restoreRecencyUnproven", "reestablishRecencyUnproven", "reestablishSecretMissing"])
+  test(`no close is offered while nobody has confirmed the channel's last state: ${mark}`, async () => {
+    const { client, routes } = wallet(engine([held(conflict(), { [mark]: true })]));
+    const { fundingHold, notes } = await client.snapshot();
+    assert.equal(fundingHold.exit, "none");
+    assert.deepEqual(fundingHold.channels, [{ ...HOLD.channels[0], exit: "none", blockedBy: "unproven" }]);
+    assert.match(notes[0], /The wallet cannot close the channel safely right now\.$/);
+    // The engine's own reason says more.
+    routes["/channels"] = [held(blocked("a later commitment was signed after the adoption"), { [mark]: true })];
+    assert.equal((await client.snapshot()).fundingHold.channels[0].blockedBy, "used-since");
+  });
+
+test("the hold says that money on chain stays there, unless another channel with a primary takes it in", async () => {
+  const stays = async (channels, over) => (await wallet(engine(channels, over)).client.snapshot()).fundingHold.staysOnChain;
+  const elsewhere = { ...other, peerPubkey: "03" + "7c".repeat(32) };
+  assert.equal(await stays([held()]), true);
+  assert.equal(await stays([checked(), elsewhere], checking), true);
+  assert.equal(await stays([held(), other]), undefined);
+  assert.equal(await stays([checked(), other], checking), undefined);
+});
 
 test("before the sixth confirmation the channel is being checked, and nothing leaves the total", async () => {
   const { client, routes } = wallet(engine([checked()], checking));
@@ -183,7 +206,7 @@ test("what was cancelled is named from the balance, and from the receipt where t
   const old = { "/balance": { onchain: 0, lightning: 0, conflictedSats: 150000, conflictedIncludesSplice: true } };
   assert.deepEqual(await cancelled(held(blocked("its signature was not kept (adopted before this version)")), old), {
     state: "held", sats: 150000, includesCancelled: true, cancelled: { kind: "transfer" }, exit: "none",
-    channels: [{ ...HOLD.channels[0], exit: "none", blockedBy: "not-kept" }],
+    channels: [{ ...HOLD.channels[0], exit: "none", blockedBy: "not-kept" }], staysOnChain: true,
   });
   const paid = { "/direct-funding/received": [receipt()], "/receive/requests": { requests: [await savedRequest()] } };
   assert.deepEqual(

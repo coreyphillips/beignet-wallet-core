@@ -22,7 +22,14 @@ const OVER = new Set(["CLOSED", "FORCE_CLOSED"]);
 const isOpen = (c) => OPEN.has(c.state === "AWAITING_REESTABLISH" ? c.preReestablishState : c.state);
 const isHeld = (c) => !!c.fundingConflict && isOpen(c);
 const isChecked = (c) => !c.fundingConflict && !!c.fundingCheck && c.htlcUsable === false && isOpen(c);
-const canClose = (c) => c.fundingConflict.exit === "earlier-funding-close";
+const hasExit = (c) => c.fundingConflict.exit === "earlier-funding-close";
+/**
+ * Since a restore or a fault nobody has confirmed the channel's last state. Its
+ * row still names the way out, but the engine closes it only for an owner who
+ * accepts the risk of losing all of it, which no app should ask for here.
+ */
+const isUnproven = (c) => !!(c.restoreRecencyUnproven || c.reestablishRecencyUnproven || c.reestablishSecretMissing);
+const canClose = (c) => hasExit(c) && !isUnproven(c);
 
 /** "held", "checking", or null when no channel is either. */
 export const holdState = (channels) =>
@@ -102,7 +109,8 @@ export function readFundingHold({ channels, balance, receipts }) {
       return {
         channelId: c.channelId,
         state: isHeld(c) ? "held" : "checking",
-        ...(!isHeld(c) ? {} : canClose(c) ? { exit: "close" } : { exit: "none", blockedBy: blockedBy(exitBlockedBy) }),
+        ...(!isHeld(c) ? {} : canClose(c) ? { exit: "close" }
+          : { exit: "none", blockedBy: hasExit(c) ? "unproven" : blockedBy(exitBlockedBy) }),
         txid: spliceTxid,
         conflictTxid,
         ...(!isHeld(c) && Number.isSafeInteger(depth) ? { confirmations: depth } : {}),

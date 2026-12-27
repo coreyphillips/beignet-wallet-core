@@ -2653,6 +2653,7 @@ export class WalletClient {
     // Out of the Lightning balance, and neither to be sent nor on its way.
     const heldSats = integerField(balance.conflictedSats ?? 0, "balance on hold");
     const hold = readFundingHold({ channels: inBitcoin, balance, receipts: fundingReceipts });
+    if (hold && !status.home) hold.staysOnChain = true;
     const totalSats =
       balance.lightning +
       balance.onchain +
