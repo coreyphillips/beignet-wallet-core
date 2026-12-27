@@ -35,6 +35,18 @@ test("a person is not told to try again where that may never help", () => {
   for (const code of ["NO_ROUTE", "OWN_INVOICE", "PAYMENT_NOT_SENT"]) assert.doesNotMatch(assetMessage(code), /try again/i);
 });
 
+both("an amount that is too small is changed where it was typed, and an invoice's own cannot be paid", async (options) => {
+  const { client, module } = payingWallet(options);
+  module.price = { units: 1n, sats: 10n };
+  const own = "This invoice is worth less than the smallest unit of the asset, so it cannot be paid with it.";
+  plain(own);
+  const refused = (request, message) => assert.rejects(client.prepareSend(request), { name: "WalletError", code: "RATE_TOO_COARSE", message });
+  await refused({ request: module.invoice({ msat: 7999n }).bolt11 }, own);
+  module.price = { units: 1000n, sats: 1n };
+  await refused({ request: module.invoice({ msat: null }).bolt11, amountUnits: "999" }, assetMessage("RATE_TOO_COARSE"));
+  assert.match(assetMessage("RATE_TOO_COARSE"), /another amount/);
+});
+
 both("a refusal says more where the wallet does", async (options) => {
   const { client, routes, module } = payingWallet(options);
   const switched = (answer) => { routes["/x/assets/switch/quote"] = answer; routes["/x/assets/switch"] = answer; };
@@ -80,7 +92,7 @@ both("nothing another node wrote reaches a person, whichever call it came back o
       assert.equal(JSON.stringify(error).includes(FOREIGN), false);
       return true;
     });
-    await refused(() => client.prepareSend({ request: second }));
+    await refused(() => client.prepareSend({ request: second }), [code, assetMessage(code === "RATE_TOO_COARSE" ? `${code} invoice` : code)]);
     await refused(() => client.send(review));
     await refused(() => client.quoteReceive({ amountUnits: "600" }));
     await refused(() => client.receive(quote));

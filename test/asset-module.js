@@ -208,7 +208,8 @@ export class AssetModule {
     if ((invoice.msat === null) !== (amountUnits !== undefined))
       return said(amountUnits === undefined ? "AMOUNT_REQUIRED" : "INVALID_PARAMS", 400);
     const msat = invoice.msat ?? ((BigInt(amountUnits) * this.price.sats) / this.price.units) * 1000n;
-    if (msat === 0n) return said("RATE_TOO_COARSE");
+    // Worth less than a sat, or less than a unit.
+    if (msat === 0n || msat * this.price.units < this.price.sats * 1000n) return said("RATE_TOO_COARSE");
     if (invoice.own) return said("OWN_INVOICE");
     const { units, fee, total } = this.cost(msat);
     const { paymentHash, description } = invoice;

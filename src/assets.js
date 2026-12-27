@@ -52,6 +52,7 @@ const MESSAGES = new Map([
   ["QUOTE_EXPIRED", "That price has run out. Ask again."],
   ["QUOTE_CHANGED", "The price has changed. Ask again."],
   ["RATE_TOO_COARSE", "At this price that amount cannot be named exactly. Try another amount."],
+  ["RATE_TOO_COARSE invoice", "This invoice is worth less than the smallest unit of the asset, so it cannot be paid with it."],
   ["SWITCH_IN_PROGRESS", "A switch is already under way. Wait until it is done."],
   ["SWITCH_NOTHING", "There is nothing in this wallet to switch."],
   ["SWITCH_BELOW_RESERVE", "One side of the channel holds too little for a switch. Send or receive a payment first."],

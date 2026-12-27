@@ -3479,6 +3479,10 @@ export class WalletClient {
     this._requireUnsent(key);
     const answer = await this._asset("/send/quote", {
       body: { request: target.invoice, ...(typedUnits === null ? {} : { amountUnits: typedUnits }) }, readOnly: true, walletId,
+    }).catch((error) => {
+      // An invoice that names its amount leaves no other to try.
+      if (fixed && error.code === "RATE_TOO_COARSE") error.message = assetMessage("RATE_TOO_COARSE invoice");
+      throw error;
     });
     // The module refuses what was paid in units, and says how that stands. The
     // engine knows what was paid in bitcoin too, before a switch.
