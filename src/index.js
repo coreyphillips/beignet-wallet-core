@@ -2223,19 +2223,21 @@ export class WalletClient {
     return [state, history, ask(underWay), ask(older), sent, ask(again)];
   }
   /**
-   * Asks once more for a payment that the engine's list calls paid and that was
-   * still open when the module said how it stands: that try may have failed
-   * between the two answers, and a later one have paid. The newest one by now
-   * is the one that was paid, unless it has failed.
+   * Asks once more for a payment in units that the engine's list calls paid and
+   * that was still open when the module said how it stands: that try may have
+   * failed between the two answers, and a later one have paid. The newest one by
+   * now is the one that was paid, unless it has failed. The engine marks a
+   * payment with its first units, so one that was paid without the mark was
+   * paid in bitcoin, and says nothing of a try in units.
    */
   async _askAgain(walletId, read, payments) {
     const { rows } = this._rowsKnown(walletId);
-    await Promise.all(payments.map(async ({ paymentHash, status }) => {
+    await Promise.all(payments.map(async ({ paymentHash, status, auxiliary }) => {
       const row = rows.get(paymentHash);
       const sent = this._assetSends.get(`${walletId}:${paymentHash}`);
       const named = row?.read >= read && row.kind === "send" && isOpen(row.phase);
       const heard = sent && !sent.old && isOpen(sent.phase);
-      if (activityStatus(status) !== "completed" || !(named || heard)) return;
+      if (auxiliary !== true || activityStatus(status) !== "completed" || !(named || heard)) return;
       const said = readPayment(await this._asset(`/send?paymentHash=${paymentHash}`, { walletId }).catch(() => null), paymentHash);
       if (!said?.cost || said.phase === "failed") return;
       said.phase = "paid";

@@ -292,6 +292,27 @@ both("a payment that ends while a refresh reads shows what it took, and not what
     }
 });
 
+both("an invoice that was paid in bitcoin stays so while a try of it in units is uncertain", async (options) => {
+  for (const by of ["here", "there"]) {
+    const module = new AssetModule();
+    const store = appStore();
+    const { bolt11, paymentHash } = module.invoice();
+    const [here, there] = [payingWallet({ ...options, module, store }), payingWallet({ ...options, module })];
+    const { client } = { here, there }[by];
+    module.ends = "uncertain";
+    const review = await client.prepareSend({ request: bolt11 });
+    await client.send(review);
+    await here.client.snapshot();
+    // The engine never had a record of that try, so nothing there kept the invoice from being paid in bitcoin.
+    module.payments.set(paymentHash, { ...module.payments.get(paymentHash), status: "COMPLETED", auxiliary: undefined });
+    for (const time of ["at first", "and later"]) {
+      const { status, asset } = (await here.client.snapshot()).activity.find((row) => row.paymentHash === paymentHash);
+      if (by === "here") assert.equal((await client.send(review)).status, "uncertain", time);
+      assert.deepEqual([[status, asset], ...store.rows().map((row) => [row.status, row.asset])], [["completed", undefined], ["completed", undefined]], `${by}, ${time}`);
+    }
+  }
+});
+
 both("the newest try is the one that was paid, also while the module says that it is on its way", async (options) => {
   for (const history of [[], ["unanswered"]]) for (const again of [false, true]) {
     const module = new AssetModule();
