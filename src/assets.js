@@ -22,6 +22,22 @@ const codeOrNull = (value) =>
 const given = (key, value) => (value === null ? {} : { [key]: value });
 /** The rows of an answer: the answer itself, or its list by that name. */
 export const listOf = (value, key) => [value, value?.[key]].find(Array.isArray) ?? [];
+/**
+ * An answer, or what stands beside a refusal, with its times ahead by the clock
+ * here, which can be hours off: each is as far ahead as the module's own `now`
+ * says, from when it was asked for. A long way ends a price early that way, and
+ * never late. `until` is that end on the steady clock. A module that does not
+ * say its time is taken to have the one here.
+ */
+export function byClockHere(answer, asked) {
+  const now = countOrNull(answer?.now);
+  const off = now === null ? 0 : Math.floor(asked.now) - now;
+  const times = {};
+  for (const name of ["now", "expiresAt", "retryAt"])
+    if (countOrNull(answer?.[name]) !== null) times[name] = answer[name] + off;
+  if (times.expiresAt !== undefined) times.until = asked.steady + times.expiresAt - asked.now;
+  return Object.keys(times).length ? { ...answer, ...times } : answer;
+}
 
 const NOT_MADE = "The switch was not made. Nothing was traded.";
 const FULL_FOR_TODAY = "That is over your primary node's limit for the day.";
@@ -104,11 +120,14 @@ const MESSAGES = new Map([
 /** What a code or a phase means, in plain words. One this package does not know gets a general sentence. */
 export const assetMessage = (code) =>
   MESSAGES.get(code) ?? "The wallet could not do this with its assets. Try again later.";
-/** The same, and more to the point where the module says beside its code what is meant, or until when. */
-export function refusalMessage(code, details, now) {
+/**
+ * The same, and more to the point where `details` say what is meant, or until
+ * when. The wait is counted from the time that they name themselves, or `now`.
+ */
+export function refusalMessage(code, details, now = Date.now()) {
   if (code === "PRIMARY_DAILY_LIMIT" && countOrNull(details?.retryAt) !== null) {
     // That day is not the one here, so its end is said as a wait: at most a day, whatever the clocks say.
-    const hours = Math.min(24, Math.max(1, Math.ceil((details.retryAt - now) / 3600000)));
+    const hours = Math.min(24, Math.max(1, Math.ceil((details.retryAt - (countOrNull(details.now) ?? now)) / 3600000)));
     return `${FULL_FOR_TODAY} Try again in ${hours === 1 ? "an hour" : `${hours} hours`}.`;
   }
   return MESSAGES.get(`${code} ${details?.phase ?? details?.needs?.side}`) ?? assetMessage(code);

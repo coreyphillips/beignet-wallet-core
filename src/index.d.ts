@@ -171,7 +171,7 @@ export interface ConversionCheck {
   /** The code of what stops it, and what it means. Absent when nothing does. */
   reason?: string;
   message?: string;
-  /** When to ask again, in milliseconds since 1970, where the wallet can tell. */
+  /** When to ask again, in milliseconds since 1970 by this device's clock, where the wallet can tell. */
   retryAt?: number;
   warnings: ConversionWarning[];
 }
@@ -189,6 +189,7 @@ export interface ConversionReview {
   keepsSats?: number;
   /** What the wallet can receive in the asset right after the switch. */
   receiveUnits?: string;
+  /** By this device's clock, whatever the wallet's says. */
   expiresAt: number;
   warnings: ConversionWarning[];
 }
@@ -528,6 +529,7 @@ export interface SendReview {
   /** The wallet's own bitcoin that goes along with the units. */
   carrierSats?: number;
   paymentHash?: string;
+  /** By this device's clock, whatever the wallet's says. */
   expiresAt: number;
   warnings: string[];
 }
@@ -593,6 +595,7 @@ export interface ReceiveQuote {
   units?: string;
   openingFeeUnits?: string;
   netUnits?: string;
+  /** By this device's clock, whatever the wallet's says. */
   expiresAt: number;
   warnings: string[];
 }
@@ -835,7 +838,7 @@ export interface WalletClientInterface {
 export class WalletError extends Error {
   code: string;
   status?: number;
-  /** When to try again, in milliseconds since 1970, where the asset module says so. */
+  /** When to try again, in milliseconds since 1970 by this device's clock, where the asset module says so. */
   retryAt?: number;
   constructor(message: string, code?: string, status?: number);
 }
@@ -856,6 +859,7 @@ export class WalletClient implements WalletClientInterface {
     connection: Connection,
     options?: {
       fetch?: typeof globalThis.fetch;
+      /** In place of the device's clock, and taken to be one that nobody sets. */
       now?: () => number;
       store?: ActivityStore;
     },
@@ -973,6 +977,18 @@ export function parseUnits(input: string, decimals: number | null): string;
 export function formatUnits(units: string, decimals: number | null): string;
 /** What a code of the asset part, or a phase of a switch, means in plain words. One that is not known gets a general sentence. */
 export function assetMessage(code: string): string;
+/**
+ * The same, and more to the point where `details` say what is meant, or until
+ * when: an error or a `ConversionCheck` of this package, or what the asset
+ * module said beside its code, as it came. A wait is counted from the `now` in
+ * them, which is the wallet's own time, or else from the last argument, which
+ * is `Date.now()` when left out.
+ */
+export function refusalMessage(
+  code: string,
+  details?: { retryAt?: number | null; now?: number | null; phase?: string; needs?: { side?: string } | null } | null,
+  now?: number,
+): string;
 export function validatePrimaryUri(input: string): string;
 export function normalizeConnection(connection: Connection): Connection;
 export function btcStringToSats(

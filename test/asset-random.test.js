@@ -6,7 +6,8 @@ import { AssetModule, numbered, payingWallet } from "./asset-module.js";
 // Payments and requests at random, by two apps on one wallet, while requests
 // get lost, come late or go unanswered, either side restarts, the price moves,
 // and the wallet holds now one unit and now another. An app may not know how a
-// payment stands. What it says must be true, then and later.
+// payment stands. What it says must be true, then and later, also where the
+// clock of its phone is off and is set to another time at any moment.
 const ROUNDS = Number(process.env.ROUNDS ?? 40);
 const FIRST = Number(process.env.SEED ?? 1);
 const STEPS = 80;
@@ -28,10 +29,12 @@ class CarelessModule extends AssetModule {
 }
 
 class World {
-  constructor(seed, { careless = false } = {}) {
+  constructor(seed, { careless = false, clocks = false } = {}) {
     this.seed = seed;
     this.state = seed * 7919 + 1;
     this.careless = careless;
+    /** Whether the phones have clocks of their own. */
+    this.clocks = clocks;
     const module = new (careless ? CarelessModule : AssetModule)({ now: 1788600000000 });
     // Prices and holdings of all sizes, up to more units than a number can count.
     const [units, sats, holds] = this.pick([
@@ -41,8 +44,10 @@ class World {
     module.holds = this.pick([20000, MINUTE, MINUTE, 10 * MINUTE]);
     module.units = module.room = this.held = holds;
     module.page = this.pick([100, 12, 5]);
+    module.tellsTime = clocks;
     /** The clock is set right once in a while. */
     this.setBack = this.below(80);
+    this.wasSet = 0;
     this.module = module;
     this.strangers = 0;
     this.invoices = [];
@@ -76,6 +81,10 @@ class World {
   open(app) {
     const { module } = this;
     const { client, calls } = payingWallet({ module, store: app.store, transport: this.pick(["host", "embedded"]) });
+    if (this.clocks) {
+      client._now = () => module.clock.now + (app.ahead ?? 0);
+      client._steady = () => module.clock.now + this.wasSet;
+    }
     Object.assign(app, { client, calls, own: new Set(), sent: new Map() });
   }
   fault(percent, ...routes) {
@@ -256,7 +265,16 @@ class World {
     if (this.chance(4)) module.unit = this.pick([dollar, gold, "bitcoin"]);
     if (this.chance(3)) this.others(1);
     // Less than an app waits after a price has run out.
-    if (this.setBack-- === 0) module.clock.now -= 45000;
+    if (this.setBack-- === 0) {
+      module.clock.now -= 45000;
+      this.wasSet += 45000;
+    }
+  }
+  /** A phone's clock is set, and its app looks before anything else happens. */
+  async setClock(app) {
+    app.ahead = this.pick([0, 90, -90, 3600, -3600, 100000]) * 1000;
+    await this.refresh(app);
+    if (this.chance(50)) this.module.arrive();
   }
   async step() {
     const app = this.pick(this.apps);
@@ -266,6 +284,8 @@ class World {
     ]);
     this.happen();
     await act();
+    // Most often while a request is on its way, which is when it matters.
+    if (this.clocks && this.chance(this.module.late.length ? 50 : 10)) await this.setClock(app);
     this.settled();
   }
   /** Pages full of payments that no app here made, so that the rows before them are off the first one. */
@@ -284,6 +304,8 @@ class World {
     const { module } = this;
     module.arrive();
     this.settled();
+    // An invoice ends by its own text, so a phone that is behind shows an old request as open for that much longer.
+    for (const app of this.apps) app.ahead = 0;
     this.ends.again = module.rows.filter((row) => row.phase === "failed" && this.phase(row.paymentHash) === "paid").length;
     for (const row of module.rows) if (["sending", "uncertain"].includes(row.phase)) module.settle(row, this.pick(["paid", "failed"]));
     for (const payment of module.payments.values()) if (payment.status === "PENDING") payment.status = "COMPLETED";
@@ -332,3 +354,7 @@ async function run(options) {
 }
 test("whatever gets lost and whoever restarts, an invoice is paid once and nothing untrue is said of it", () => run());
 test("an app pays an invoice once by itself, whatever the wallet would let it do", () => run({ careless: true }));
+test("nor is anything paid twice or said untruly where the clocks of the phones are off and get set", async () => {
+  await run({ clocks: true });
+  await run({ clocks: true, careless: true });
+});

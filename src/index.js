@@ -43,6 +43,7 @@ import {
   MAX_UNITS,
   WHOLE_UNITS_NOTE,
   assetMessage,
+  byClockHere,
   fillAsset,
   fillConversion,
   idOrNull,
@@ -88,7 +89,7 @@ import {
   worth,
 } from "./demo-assets.js";
 import { cleanText } from "./text.js";
-export { DEMO_ASSETS, assetMessage };
+export { DEMO_ASSETS, assetMessage, refusalMessage };
 export {
   parsePayment,
   btcStringToSats,
@@ -112,7 +113,8 @@ const MAX_SATS = 2_100_000_000_000_000;
 /** How long a snapshot waits for the wallet's assets once it has the bitcoin part. */
 const ASSET_WAIT_MS = 5000;
 // How long after its price has run out a switch or a payment may still turn out
-// to have started: clocks differ, and a request can be long on its way.
+// to have started: that end is early by as long as its answer was on its way,
+// and one of an older module is by another clock.
 const START_MARGIN_MS = 60000;
 /** The most pages of the module's history that are read in one go: all it keeps. */
 const HISTORY_PAGES = 20;
@@ -142,6 +144,8 @@ const lockedFundings = (channel) =>
   Array.isArray(channel?.lockedFundingTxids)
     ? channel.lockedFundingTxids.filter((txid) => typeof txid === "string")
     : [];
+/** The device's own clock, which can be off, and can be set at any time. */
+const deviceTime = () => Date.now();
 let sequence = 0;
 const uid = () =>
   globalThis.crypto?.randomUUID?.() ??
@@ -1599,13 +1603,13 @@ export class WalletClient {
     this.connection = normalizeConnection(connection);
     this.demo = false;
     this._fetch = options.fetch || globalThis.fetch;
-    this._now = options.now || Date.now;
+    this._now = options.now || deviceTime;
     this._sendReviews = new Map();
     this._receiveQuotes = new Map();
     this._conversionReviews = new Map();
     // By wallet, the switch last started here or seen under way: what was last
-    // said of it, when it was first known, and until when a start of it that
-    // got no answer may still begin.
+    // said of it, when it was first known, and until when on the steady clock a
+    // start of it that got no answer may still begin.
     this._switches = new Map();
     // Wallets with the start of a switch on its way.
     this._switchStarts = new Set();
@@ -2198,20 +2202,39 @@ export class WalletClient {
     return record;
   }
   /**
-   * Asks the asset module. A refusal keeps its code and gets this package's
-   * words. `refused` marks one of the module's own: only the module can say
-   * what it did or did not do.
+   * A clock that goes on when the device's own is set, though it can stand still
+   * while the device sleeps. It counts from anywhere, so it is compared with
+   * itself alone. A clock that an app gives is taken to be never set.
+   */
+  _steady() {
+    return this._now === deviceTime ? globalThis.performance?.now?.() ?? deviceTime() : this._now();
+  }
+  /**
+   * Whether a price that ends at `expiresAt`, and at `until` on the steady
+   * clock, is still good by both. One in bitcoin has the first alone.
+   */
+  _isGood({ expiresAt }, until = Infinity) {
+    return expiresAt > this._now() && until > this._steady();
+  }
+  /**
+   * Asks the asset module, whose times ahead come by the clock here. A refusal
+   * keeps its code and gets this package's words. `refused` marks one of the
+   * module's own: only the module can say what it did or did not do.
    */
   async _asset(path, { body, readOnly, headers, walletId } = {}) {
+    const asked = { now: this._now(), steady: this._steady() };
     try {
-      return await this._request(
+      const answer = await this._request(
         this._walletPath(`/x/assets${path}`, walletId), body ? "POST" : "GET", body, readOnly, headers,
       );
+      // The daemon repeats its answer to a key for a day, with the time of the
+      // first one, and nobody here can tell. So none of its times counts.
+      return headers ? answer : byClockHere(answer, asked);
     } catch ({ code, status, refusal }) {
-      const retryAt = refusal?.details?.retryAt;
-      throw Object.assign(new WalletError(refusalMessage(code, refusal?.details, this._now()), code, status), {
+      const details = byClockHere(refusal?.details, asked);
+      throw Object.assign(new WalletError(refusalMessage(code, details, this._now()), code, status), {
         ...(refusal ? { refused: true } : {}),
-        ...(Number.isSafeInteger(retryAt) ? { retryAt } : {}),
+        ...(Number.isSafeInteger(details?.retryAt) ? { retryAt: details.retryAt } : {}),
       });
     }
   }
@@ -2381,7 +2404,7 @@ export class WalletClient {
     } catch (error) {
       const known = this._knownSwitch(walletId, id);
       if (!unknownToModule(error) || !known?.mayStartUntil) throw error;
-      if (known.conversion.phase === "uncertain" && this._now() >= known.mayStartUntil)
+      if (known.conversion.phase === "uncertain" && this._steady() >= known.mayStartUntil)
         known.conversion = readConversion({ ...known.conversion, phase: "returned", reason: "QUOTE_EXPIRED" });
       return clone(known.conversion);
     }
@@ -2488,7 +2511,7 @@ export class WalletClient {
     const epoch = this._epoch;
     const walletId = this.connection.walletId;
     const record = this._record();
-    const asked = this._now();
+    const asked = this._steady();
     let engineRead;
     const assetReads = this._askAssets(record, new Promise((resolve) => { engineRead = resolve; }));
     const switchBefore = this._switches.get(walletId)?.conversion.id;
@@ -3639,7 +3662,7 @@ export class WalletClient {
     this._assertEpoch(epoch);
     const quote = readPaymentQuote(answer, paymentHash, unit.assetId);
     requires(quote && (fixed === null || quote.amountSats === fixed), assetMessage("INVALID_RESPONSE"), "INVALID_RESPONSE");
-    requires(quote.expiresAt > this._now(), assetMessage("QUOTE_EXPIRED"), "QUOTE_EXPIRED");
+    requires(this._isGood(quote, answer.until), assetMessage("QUOTE_EXPIRED"), "QUOTE_EXPIRED");
     const { id, amountSats, units, feeUnits, totalUnits, carrierSats, expiresAt } = quote;
     const review = {
       id,
@@ -3655,7 +3678,7 @@ export class WalletClient {
       expiresAt,
       warnings: (parsed.warnings || []).map((w) => w.message),
     };
-    this._sendReviews.set(id, { review: clone(review), walletId });
+    this._sendReviews.set(id, { review: clone(review), walletId, until: answer.until });
     return review;
   }
   /**
@@ -3675,9 +3698,9 @@ export class WalletClient {
     const held = this._sendReviews.get(review.id);
     if (!held) return this._sentBefore(review);
     requires(JSON.stringify(review) === JSON.stringify(held.review), "The payment changed. Review it again before sending.", "REVIEW_CHANGED");
-    requires(held.review.expiresAt > this._now(), "This fee quote expired. Review the payment again.", "QUOTE_EXPIRED");
+    requires(this._isGood(held.review, held.until), "This fee quote expired. Review the payment again.", "QUOTE_EXPIRED");
     this._requireUnsent(key);
-    const sent = this._trackPayment(walletId, held.review);
+    const sent = this._trackPayment(walletId, held.review, held.until);
     sent.call = this._startPayment(sent)
       .catch((error) => {
         if (this._assetSends.get(key) === sent) this._assetSends.delete(key);
@@ -3689,10 +3712,11 @@ export class WalletClient {
   /**
    * Remembers a payment that is sent from here. `phase` is null until something
    * is known of it, `told` says that the module has named this very quote, and
-   * `old` that the last refresh was not told of one that is open.
+   * `old` that the last refresh was not told of one that is open. `until` is
+   * the end of its price on the steady clock.
    */
-  _trackPayment(walletId, review) {
-    const sent = { walletId, review: clone(review), at: this._now(), phase: null, told: false, old: true, cost: costOf(review), call: null };
+  _trackPayment(walletId, review, until) {
+    const sent = { walletId, review: clone(review), until, at: this._now(), phase: null, told: false, old: true, cost: costOf(review), call: null };
     this._assetSends.set(`${walletId}:${review.paymentHash}`, sent);
     return sent;
   }
@@ -3732,7 +3756,7 @@ export class WalletClient {
    */
   async _findPayment(sent) {
     const { told, walletId, review: { id, paymentHash } } = sent;
-    const asked = this._now();
+    const asked = this._steady();
     let said = null;
     try {
       said = readPayment(await this._asset(`/send?paymentHash=${paymentHash}`, { walletId }), paymentHash);
@@ -3746,10 +3770,11 @@ export class WalletClient {
     return said;
   }
   /**
-   * Takes in what was read from `asked` on of the newest payment of an invoice,
-   * null for none. Another try of it can be an older one, so it counts only
-   * where it has paid the invoice, or while nothing is known of this one. One
-   * that is not known may still start until its quote has run out.
+   * Takes in what was read from `asked` on, by the steady clock, of the newest
+   * payment of an invoice, null for none. Another try of it can be an older one,
+   * so it counts only where it has paid the invoice, or while nothing is known
+   * of this one. One that is not known may still start until its quote has run
+   * out.
    */
   _hearPayment(sent, said, asked) {
     // Answers can overtake each other: an invoice that has been paid stays so.
@@ -3761,7 +3786,7 @@ export class WalletClient {
       Object.assign(sent, { phase, old: false });
       if (cost) sent.cost = { ...cost, unit: fillAsset(cost.unit, sent.review.unit) };
     } else if (!sent.told) {
-      const over = asked >= sent.review.expiresAt + START_MARGIN_MS;
+      const over = asked >= sent.until + START_MARGIN_MS;
       if (over || sent.phase) Object.assign(sent, { phase: over ? "failed" : "uncertain", old: true, cost: costOf(sent.review) });
     }
   }
@@ -4105,7 +4130,7 @@ export class WalletClient {
     this._assertEpoch(epoch);
     const read = readRequestQuote(answer, unit.assetId, units);
     requires(read, assetMessage("INVALID_RESPONSE"), "INVALID_RESPONSE");
-    requires(read.expiresAt > this._now(), assetMessage("QUOTE_EXPIRED"), "QUOTE_EXPIRED");
+    requires(this._isGood(read, answer.until), assetMessage("QUOTE_EXPIRED"), "QUOTE_EXPIRED");
     const { id, amountSats, openingFeeUnits, netUnits } = read;
     const quote = {
       id,
@@ -4118,7 +4143,8 @@ export class WalletClient {
       expiresAt: Math.min(this._now() + 60000, read.expiresAt),
       warnings: [],
     };
-    this._receiveQuotes.set(id, { quote: clone(quote), walletId, plan: "units", rec, assets: true });
+    const until = Math.min(this._steady() + 60000, answer.until);
+    this._receiveQuotes.set(id, { quote: clone(quote), walletId, plan: "units", rec, assets: true, until });
     return quote;
   }
   /**
@@ -4365,7 +4391,7 @@ export class WalletClient {
       "REVIEW_CHANGED",
     );
     requires(
-      quote.expiresAt > this._now(),
+      this._isGood(quote, held.until),
       "The receive quote expired. Review the request again.",
       "QUOTE_EXPIRED",
     );
@@ -5405,9 +5431,12 @@ export class WalletClient {
     this._assertEpoch(epoch);
     const review = readQuote(answer, target);
     requires(review, assetMessage("INVALID_RESPONSE"), "INVALID_RESPONSE");
-    requires(review.expiresAt > this._now(), assetMessage("QUOTE_EXPIRED"), "QUOTE_EXPIRED");
+    requires(this._isGood(review, answer.until), assetMessage("QUOTE_EXPIRED"), "QUOTE_EXPIRED");
     for (const side of ["gives", "getsAbout"]) review[side] = nameAsset(review[side], this._knownAssets);
-    this._conversionReviews.set(review.id, { walletId: this.connection.walletId, review: clone(review) });
+    // The module gives a price again while it is good. By the clock here it has
+    // another end each time, since no two answers take as long.
+    const ends = [...(this._conversionReviews.get(review.id)?.ends ?? []), review.expiresAt];
+    this._conversionReviews.set(review.id, { walletId: this.connection.walletId, review: clone(review), until: answer.until, ends });
     return review;
   }
   /**
@@ -5422,12 +5451,13 @@ export class WalletClient {
     // One at a time: a second could be refused while the first begins the same switch.
     requireNoSwitch(this._switchStarts.has(walletId));
     const held = this._conversionReviews.get(review?.id);
-    const usable = held?.walletId === walletId && held.review.expiresAt > this._now();
+    const usable = held?.walletId === walletId && this._isGood(held.review, held.until);
     // A review that was sent before is answered with its switch: an error would say that none started.
     const sent = this._knownSwitch(walletId, review?.id);
     if (!usable && sent) return clone(sent.conversion);
     requires(held?.walletId === walletId, "Ask for the price of this switch again before you start it.", "INVALID_REVIEW");
-    requires(JSON.stringify(review) === JSON.stringify(held.review),
+    const { expiresAt } = held.review;
+    requires(held.ends.includes(review.expiresAt) && JSON.stringify({ ...review, expiresAt }) === JSON.stringify(held.review),
       "The switch changed. Review it again before you start it.", "REVIEW_CHANGED");
     requires(usable, assetMessage("QUOTE_EXPIRED"), "QUOTE_EXPIRED");
     this._switchStarts.add(walletId);
@@ -5438,12 +5468,12 @@ export class WalletClient {
       requires(this._conversionReviews.get(review.id) === held,
         "Ask for the price of this switch again before you start it.", "INVALID_REVIEW");
       this._conversionReviews.delete(review.id);
-      return await this._startSwitch(walletId, held.review);
+      return await this._startSwitch(walletId, held);
     } finally {
       this._switchStarts.delete(walletId);
     }
   }
-  async _startSwitch(walletId, { id, gives, getsAbout: gets, feeSats, expiresAt }) {
+  async _startSwitch(walletId, { review: { id, gives, getsAbout: gets, feeSats }, until }) {
     const reviewed = { id, phase: "uncertain", gives, gets, feeSats };
     // A quote that was not used can come again. How its last start ended says
     // nothing about this one.
@@ -5472,7 +5502,7 @@ export class WalletClient {
         // A snapshot may have heard of it meanwhile.
         if (known && !known.mayStartUntil) return clone(known.conversion);
         const conversion = readConversion({ ...reviewed, reason: problem.refused ? problem.code : undefined });
-        const mayStartUntil = expiresAt + START_MARGIN_MS;
+        const mayStartUntil = until + START_MARGIN_MS;
         this._switches.set(walletId, { at: known?.at ?? this._now(), mayStartUntil, conversion: clone(conversion) });
         return conversion;
       }

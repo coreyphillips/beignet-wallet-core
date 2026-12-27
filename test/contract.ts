@@ -3,10 +3,12 @@ import {
   DemoWalletClient,
   EmbeddedWalletClient,
   WalletClient,
+  WalletError,
   assetMessage,
   formatUnits,
   parsePayment,
   parseUnits,
+  refusalMessage,
   type WalletClientInterface,
   type Activity,
   type AssetUnit,
@@ -122,6 +124,13 @@ async function verifyContract(
   const check = await client.canConvert(assets[0]?.assetId ?? null);
   const again: number | undefined = check.can ? undefined : check.retryAt;
   const why: string | undefined = check.message ?? check.warnings[0]?.message;
+  // What an app has of a refusal: a check, an error, or the module's own words beside the code.
+  const waits: string[] = [
+    refusalMessage(check.reason ?? "", check),
+    refusalMessage("PRIMARY_DAILY_LIMIT", new WalletError("", "PRIMARY_DAILY_LIMIT")),
+    refusalMessage("PRIMARY_DAILY_LIMIT", { retryAt: 3600000, now: 0 }),
+    refusalMessage("SWITCH_BELOW_RESERVE", { needs: { side: "wallet" }, retryAt: null, now: null }, 0),
+  ];
   const price: ConversionReview = await client.quoteConversion({ to: null });
   const pays: string =
     price.gives.unit === null ? String(price.gives.sats) : formatUnits(price.gives.units, price.gives.unit.decimals);
@@ -146,6 +155,7 @@ async function verifyContract(
   void takenBack;
   void again;
   void why;
+  void waits;
   void pays;
   void stands;
   void holdsAssets;

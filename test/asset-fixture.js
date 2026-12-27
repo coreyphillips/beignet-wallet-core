@@ -98,7 +98,8 @@ const defaults = {
  * A wallet whose engine has the asset module, over either transport. `routes`
  * replaces answers by path and may be changed while a test runs. An answer is
  * a value, a function of the body and the query, a `refusal()` or `lost()`.
- * Two clients of one wallet share its `clock`.
+ * Two clients of one wallet share its `clock`. With null for one a client goes
+ * by the device's, as in an app.
  */
 export function assetWallet(routes = {}, options = {}) {
   const { transport = "host", store } = options;
@@ -121,7 +122,7 @@ export function assetWallet(routes = {}, options = {}) {
   };
   const client = transport === "host"
     ? new WalletClient({ url: "http://127.0.0.1:8787", token: "test-token", walletId: "wallet-1" }, {
-        now: () => clock.now,
+        ...(clock ? { now: () => clock.now } : {}),
         store,
         fetch: async (url, { method, body, headers }) => {
           const value = await answer(method, url, body && JSON.parse(body), headers);
@@ -150,7 +151,7 @@ export function assetWallet(routes = {}, options = {}) {
         },
       });
   // The in-process client takes no clock of its own.
-  if (transport !== "host") client._now = () => clock.now;
+  if (clock && transport !== "host") client._now = () => clock.now;
   return { client, calls, record, routes: answers, clock, asked: (path) => calls.filter((call) => call.path === path) };
 }
 
