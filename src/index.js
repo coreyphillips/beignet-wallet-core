@@ -942,7 +942,9 @@ function restoreActivity(known, read) {
     const previous = known.get(row.id) ?? byReference.get(row.reference);
     // Drain progress comes from the durable coordinator, including a shallow
     // reorg or completed cancellation. Its current settlement state wins.
-    if (previous && row.status !== "completed" && !row.drain) return { ...previous };
+    // So does a dropped composite: only its record's stage completed it.
+    if (previous && row.status !== "completed" && !row.drain && !droppedChannelSend(row))
+      return { ...previous };
     return keepPayAll(keepDrain(row, previous), previous);
   });
   const kept = [...known.values()]
@@ -1160,19 +1162,31 @@ const channelSendStatus = (stage) =>
     : typeof stage === "string" && stage ? "pending"
     : "uncertain";
 /**
+ * The id a channel send keeps: its composite record's, once the engine has
+ * started one. The engine names a send by the quote it executed only while
+ * that runtime lives, and lists it under the record alone after a restart.
+ */
+const channelSendId = (s) => text(s?.compositeId) || text(s?.id);
+/** A composite send's row whose transaction the engine reports dropped. */
+const droppedChannelSend = (row) => row?.dropped === true && row.channelSend?.kind === "composite";
+/**
  * The engine's composite channel sends as activity rows (coreyphillips/beignet#1922):
  * one sent payment each, never the internal funding outputs the transaction
  * also makes. The row's reference is the engine's record id, which is also
  * what the submission row of the same send was recorded under, so the two
- * read as one.
+ * read as one. A send whose transaction the engine reports dropped failed,
+ * whatever stage its record is at: a record stays LOCKED after its
+ * transaction is gone.
  */
-function channelSendRows(sends, now) {
+function channelSendRows(sends, now, droppedTxids = new Set()) {
   return (Array.isArray(sends) ? sends : [])
-    .filter((s) => s && s.kind === "composite" && typeof s.id === "string" && s.id)
+    .filter((s) => s && s.kind === "composite" && channelSendId(s))
     .map((s) => {
-      const status = channelSendStatus(s.stage);
+      const dropped = droppedTxids.has(text(s.txid));
+      const status = dropped ? "failed" : channelSendStatus(s.stage);
+      const id = channelSendId(s);
       return {
-        id: `channel-send:${s.id}`,
+        id: `channel-send:${id}`,
         kind: "sent",
         title:
           status === "completed" ? "Bitcoin sent"
@@ -1180,7 +1194,8 @@ function channelSendRows(sends, now) {
             : status === "pending" ? "Bitcoin payment pending"
             : "Payment result unknown",
         description:
-          status === "failed" && text(s.reason) ? text(s.reason).slice(0, 200)
+          dropped ? "Its transaction was replaced or dropped before it confirmed."
+            : status === "failed" && text(s.reason) ? text(s.reason).slice(0, 200)
             : text(s.address) ? `Paid out of several channels in one transaction.` : "",
         amountSats: Number.isSafeInteger(s.amountSats) && s.amountSats >= 0 ? s.amountSats : 0,
         feeSats: Number.isSafeInteger(s.feeSats) && s.feeSats >= 0 ? s.feeSats : 0,
@@ -1188,10 +1203,11 @@ function channelSendRows(sends, now) {
         feeEstimated: status !== "completed",
         status,
         timestamp: Number.isFinite(s.startedAt) ? s.startedAt : now,
-        reference: s.id,
+        reference: id,
         ...(text(s.txid) ? { txid: text(s.txid) } : {}),
         ...(text(s.address) ? { address: text(s.address) } : {}),
-        channelSend: { kind: "composite", id: s.id, ...(text(s.stage) ? { stage: text(s.stage) } : {}) },
+        ...(dropped ? { dropped: true } : {}),
+        channelSend: { kind: "composite", id, ...(text(s.stage) ? { stage: text(s.stage) } : {}) },
       };
     });
 }
@@ -1398,6 +1414,16 @@ export class WalletClient {
     if (!ledger) return;
     let changed = false;
     for (const row of rows) {
+      // A dropped composite is no longer a completed payment. Kept, its
+      // completed row would come back once the engine stops listing it.
+      if (droppedChannelSend(row)) {
+        for (const [id, saved] of ledger)
+          if (id === row.id || saved.reference === row.reference) {
+            ledger.delete(id);
+            changed = true;
+          }
+        continue;
+      }
       if (row.status !== "completed" && !row.drain) continue;
       const { receiveStatusUnavailable, ...read } = row;
       let final = keepPayAll(keepDrain(read, ledger.get(row.id)), ledger.get(row.id));
@@ -2130,13 +2156,25 @@ export class WalletClient {
     // A composite channel send is one sent payment; the transaction it made
     // also funds the participating channels, which the merge above would
     // otherwise read as an internal transfer.
-    const composites = channelSendRows(channelSends, this._now());
+    const composites = channelSendRows(
+      channelSends,
+      this._now(),
+      new Set(transactions.filter(isDropped).map((tx) => tx.txid)),
+    );
     if (composites.length > 0) {
       const compositeTxids = new Set(composites.map((row) => row.txid).filter(Boolean));
       activity = [
         ...activity.filter((row) => !row.txid || !compositeTxids.has(row.txid) || journal.some((entry) => entry.id === row.id)),
         ...composites,
       ];
+      // A failed record, dropped or aborted, is the last word on the
+      // submission this client made under it. Kept, the submission reads as
+      // pending again once the engine stops listing the record.
+      const failed = new Set(composites.filter((row) => row.status === "failed").map((row) => row.channelSend.id));
+      if (failed.size > 0)
+        this._localActivity = this._localActivity.filter(
+          (row) => row.walletId !== walletId || !failed.has(row.channelSend?.id),
+        );
     }
     // What the wallet already knew joins the read before the saved requests
     // are reconciled, so a remembered receipt marks its request paid and a
@@ -2391,6 +2429,21 @@ export class WalletClient {
         status === "failed" ? problem?.message || "The wallet drain was cancelled." :
         "The wallet drain is pending. Follow its progress in Activity before sending again." };
   }
+  /**
+   * Refuses while the engine's outgoing Lightning payment for this hash is
+   * settled or pending. No record, or a failed one, passes here, and the
+   * engine has the last word when the funding is submitted: only it knows
+   * whether a failed payment still has an HTLC out. A read that fails for
+   * any other reason refuses too: the answer is not known.
+   */
+  async _checkLightningPaymentHash(paymentHash, code = "ALREADY_SUBMITTED") {
+    const prior = await this._get(`/payment?paymentHash=${encodeURIComponent(paymentHash)}`).catch((error) => {
+      if (error?.code !== "NOT_FOUND") throw error;
+      return null;
+    });
+    requires(!prior || activityStatus(prior.status) === "failed",
+      "This payment was already submitted. Check Activity before sending again.", code);
+  }
   async _prepareSend({ request, amountSats, max = false, feeRate } = {}, holdReview) {
     const epoch = this._epoch;
     const rec = await this._record();
@@ -2602,6 +2655,21 @@ export class WalletClient {
         this._get("/fees/estimates"),
       ]);
       if (fundingCoin) {
+        // A unified request's invoice may be on its way over Lightning, from
+        // this client or an earlier one, and then both would settle. The
+        // engine refuses the funding when it is submitted. This refuses
+        // sooner, before the review is shown.
+        if (parsed.lightning?.kind === "bolt11") {
+          const decoded = await this._post("/invoice/decode", { bolt11: parsed.lightning.invoice }, true);
+          paymentHash = text(decoded.paymentHash);
+          requires(paymentHash, "The wallet could not verify this invoice.", "INVALID_RESPONSE");
+          requires(
+            !this._paymentLocks.has(`${this.connection.walletId}:${paymentHash}`),
+            "This payment was already submitted. Check Activity before sending again.",
+            "ALREADY_SUBMITTED",
+          );
+          await this._checkLightningPaymentHash(paymentHash);
+        }
         feeSats = DIRECT_FUNDING_FEE_HEADROOM_SATS;
         expiresAt = Math.min(expiresAt, parsed.funding.expiresAt);
         path = "/direct-funding/send";
@@ -2610,6 +2678,9 @@ export class WalletClient {
           amountSats: amount,
           feeHeadroomSats: feeSats,
           address: destination,
+          // The engine checks the invoice again as it admits the spend, so
+          // nothing can start between that check and the funding.
+          ...(paymentHash ? { paymentHash } : {}),
         };
         warnings.push(
           "Paid as direct funding. Your coin becomes the recipient's channel funding in one transaction.",
@@ -2634,6 +2705,7 @@ export class WalletClient {
           path,
           body,
           envelope: parsed.funding.envelope,
+          paymentHash,
         });
         return review;
       }
@@ -2829,6 +2901,14 @@ export class WalletClient {
       "This fee quote expired. Review the payment again.",
       "QUOTE_EXPIRED",
     );
+    // Another client may have paid the invoice since the review. Read before
+    // the locks, so nothing is awaited between checking them and taking them.
+    // Refused as DUPLICATE_PAYMENT, since ALREADY_SUBMITTED tells the caller
+    // a submission of its own may be out, and this funding never went out.
+    if (held.path === "/direct-funding/send" && held.paymentHash) {
+      await this._checkLightningPaymentHash(held.paymentHash, "DUPLICATE_PAYMENT");
+      this._assertEpoch(epoch);
+    }
     if (held.paymentHash)
       requires(
         !this._paymentLocks.has(`${held.walletId}:${held.paymentHash}`),
@@ -2871,7 +2951,10 @@ export class WalletClient {
       this._assertEpoch(epoch);
       return result;
     }
-    if (held.paymentHash)
+    // A snapshot releases the invoice's lock when its Lightning payment
+    // fails, which says nothing about a funding, so a funding takes only its
+    // envelope's lock.
+    if (held.paymentHash && held.path !== "/direct-funding/send")
       this._paymentLocks.add(`${held.walletId}:${held.paymentHash}`);
     if (held.envelope)
       this._paymentLocks.add(`${held.walletId}:df:${held.envelope}`);
@@ -2910,7 +2993,7 @@ export class WalletClient {
           : "uncertain";
       const composite =
         held.path === "/channel-send/execute" && held.review.channelSend
-          ? { ...held.review.channelSend, id: text(response?.id) || held.body.quoteId }
+          ? { ...held.review.channelSend, id: channelSendId(response) || held.body.quoteId }
           : null;
       const payAll = payAllRecord(response?.payAll);
       if (held.path === "/invoice/pay-all")
@@ -2969,9 +3052,10 @@ export class WalletClient {
   }
   /**
    * Pay a direct-funding request once. The engine rejects only before the
-   * witness leaves, so a throw or a pre-witness status means nothing was
-   * spent: the result is a failure, the envelope is remembered as declined,
+   * witness leaves, so a coded refusal or a pre-witness status means nothing
+   * was spent: the result is a failure, the envelope is remembered as declined,
    * and the next review of the same request quotes a plain address payment.
+   * Any other throw is uncertain and keeps the request held.
    * The route is never changed inside this call; the user reviews the other
    * one. Anything after the witness is a payment out of our hands and is
    * shown as it stands.
@@ -2985,10 +3069,23 @@ export class WalletClient {
         description: boundedDescription(review.description),
       });
     } catch (error) {
-      // In-process, every throw is pre-witness by the engine's contract. Over
-      // a host connection only a coded refusal is certain; a lost connection
-      // is not, and stays uncertain like any other lost payment response.
-      if (this.embedded || knownRefusal(error)) {
+      // The invoice is paid or still on its way over Lightning. Nothing was
+      // spent, but the address must not be offered in its place.
+      if (error?.code === "DUPLICATE_PAYMENT") {
+        this._paymentLocks.delete(`${held.walletId}:df:${held.envelope}`);
+        throw new WalletError(
+          "This invoice is paid or still on its way over Lightning. Nothing was sent.",
+          "DUPLICATE_PAYMENT",
+        );
+      }
+      // Only a coded refusal is certain. In-process the engine's refusals
+      // carry their code, but the runtime also saves the engine's reply after
+      // the funding is signed, and reports a failed save as RESULT_UNCERTAIN.
+      // Over a host connection a lost response is the same.
+      if (
+        knownRefusal(error) ||
+        (this.embedded && text(error?.code) && error.code !== "RESULT_UNCERTAIN")
+      ) {
         answer = error instanceof Error ? error : new Error(String(error));
       } else {
         return {
@@ -2998,8 +3095,9 @@ export class WalletClient {
           feeSats: review.feeSats,
           feeKnown: true,
           feeEstimated: true,
-          message:
-            "The connection ended without a final result. The payment may still complete. Check Activity; do not send it again.",
+          message: this.embedded
+            ? "The wallet did not confirm the result. The direct funding may still complete. Check Activity; do not send it again."
+            : "The connection ended without a final result. The payment may still complete. Check Activity; do not send it again.",
         };
       }
     }
@@ -3036,7 +3134,9 @@ export class WalletClient {
     };
   }
   async _recordSubmission(review, held, result) {
-    if (result.status === "failed" && held.paymentHash)
+    // A funding never took the invoice's lock, so the one it finds belongs
+    // to a Lightning payment sent while the funding was out.
+    if (result.status === "failed" && held.paymentHash && held.path !== "/direct-funding/send")
       this._paymentLocks.delete(`${held.walletId}:${held.paymentHash}`);
     const reference = review.method === "drain" ? review.id
       : result.channelSend?.id || result.paymentHash || result.txid || review.id;
