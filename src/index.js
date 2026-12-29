@@ -109,6 +109,10 @@ export const DEFAULT_HOST_URL = "http://127.0.0.1:8787";
 export const LIGHTNING_FEE_HEADROOM_SATS = 10;
 export const DEFAULT_PRIMARY_URI =
   "025501f56b72e7b999443b836ae1bff4c6fff514943d3f6677302a9189949bd99c@ulyeemszaigzrvpjcjcby4ehibrvsuqi5sq4dmmew2urk2nse5f7spid.onion:9102";
+// Only the published mainnet link may be included in a funding request.
+// A custom pairing with the same Lightning key can still be private.
+export const DEFAULT_IROH_PRIMARY_URI =
+  "025501f56b72e7b999443b836ae1bff4c6fff514943d3f6677302a9189949bd99c@iroh:8ec01f040891cb3f9973a1f6139d36c24a4e42b2939186e1508848fc09f8a640?relay=https%3A%2F%2Fuse1-1.relay.n0.iroh.link.%2F";
 const MAX_SATS = 2_100_000_000_000_000;
 /** How long a snapshot waits for the wallet's assets once it has the bitcoin part. */
 const ASSET_WAIT_MS = 5000;
@@ -4554,7 +4558,13 @@ export class WalletClient {
       );
     else if (!lightningOnly && held.plan !== "offline")
       try {
+        const { network, lfbw } = held.rec;
+        const publicPrimary =
+          network === "mainnet" &&
+          (lfbw?.primaryUri === DEFAULT_IROH_PRIMARY_URI ||
+            lfbw?.primaries?.some((p) => p.uri === DEFAULT_IROH_PRIMARY_URI));
         const f = await this._post("/direct-funding/request", {
+          ...(publicPrimary ? { publicIrohUri: DEFAULT_IROH_PRIMARY_URI } : {}),
           ...(amount != null ? { amountSats: amount } : {}),
           ...(held.rec.reach?.host
             ? { host: held.rec.reach.host, port: held.rec.reach.port }

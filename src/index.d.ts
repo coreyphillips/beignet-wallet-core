@@ -963,6 +963,7 @@ export class DemoWalletClient implements WalletClientInterface {
   diagnostics(): Promise<WalletDiagnostics>;
 }
 export const DEFAULT_PRIMARY_URI: string;
+export const DEFAULT_IROH_PRIMARY_URI: string;
 export const DEFAULT_HOST_URL: string;
 /** Routing fee a Lightning send may pay above the estimate. */
 export const LIGHTNING_FEE_HEADROOM_SATS: number;
