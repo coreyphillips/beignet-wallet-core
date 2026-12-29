@@ -5,6 +5,7 @@ import {
   EmbeddedWalletClient,
   DemoWalletClient,
   DEFAULT_PRIMARY_URI,
+  DEFAULT_IROH_PRIMARY_URI,
   LIGHTNING_FEE_HEADROOM_SATS,
   MAX_FEE_RATE,
   parseSats,
@@ -1210,6 +1211,32 @@ test("only host JIT quote reads outlast the engine's 15-second reply window", as
   t.mock.timers.tick(1);
   await config;
   assert.equal(configSignal.aborted, true);
+});
+
+test("only the public mainnet Iroh primary can share its link in a unified request", async () => {
+  const privateUri = PK + "@iroh:" + "b".repeat(64);
+  for (const [primaryUri, primaries, expected] of [
+    [DEFAULT_IROH_PRIMARY_URI, [], DEFAULT_IROH_PRIMARY_URI],
+    [privateUri, [], undefined],
+    [DEFAULT_PRIMARY_URI, [], undefined],
+    [privateUri, [{ uri: DEFAULT_IROH_PRIMARY_URI }], DEFAULT_IROH_PRIMARY_URI],
+  ]) {
+    const { client, calls } = fixture({
+      "/api/wallets/wallet-1": {
+        ...record,
+        lfbw: { ...record.lfbw, primaryUri, primaries },
+      },
+    });
+    const request = await client.receive(
+      await client.quoteReceive({ amountSats: 10000 }),
+    );
+    const body = calls.find((c) => c.path === "/direct-funding/request").body;
+    assert.equal(body.publicIrohUri, expected);
+    assert.equal(body.amountSats, 10000);
+    assert.ok(!JSON.stringify(body).includes(privateUri));
+    assert.match(request.uri, /bgnq=/);
+    assert.match(request.uri, /lightning=/);
+  }
 });
 
 test("optional direct-funding absence remains visible while returning valid unified ordinary request", async () => {
