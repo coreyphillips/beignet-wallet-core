@@ -103,6 +103,17 @@ both("a payment that began between two reads of a refresh is followed behind the
   assert.deepEqual(await shown(), ["completed", "6000"]);
 });
 
+both("a failed try does not stand for one that began between the two reads of a refresh", async (options) => {
+  for (const unit of [dollar, gold]) for (const seen of [true, false]) {
+    const { module, here, row, started, said } = await paidElsewhere(options, { ends: "sending", unit, seen });
+    // The engine's list was read after the module's, which knows the first try alone.
+    const [second] = module.rows.splice(0, 1);
+    for (const wallet of [here, started()]) assert.deepEqual(await row(wallet), ["pending", undefined, null]);
+    module.rows.unshift(second);
+    for (const wallet of [here, started()]) assert.deepEqual(await row(wallet), said);
+  }
+});
+
 both("a try that is still out is not shown as the failed one before it, whatever the clock said", async (options) => {
   const { module, here, row, started, said } = await paidElsewhere(options, { ends: "sending", back: 45000 });
   for (const wallet of [here, started()]) assert.deepEqual(await row(wallet), said);
