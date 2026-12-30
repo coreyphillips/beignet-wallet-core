@@ -422,15 +422,16 @@ function paymentRow(entry, hash, engine) {
 /**
  * Whether the payment of an invoice that the engine lists can be another one
  * than this try of it in units. `old` says that the module named the try
- * before and not in this read, so that it may have failed since. Once the
- * engine calls the invoice paid, so may any try that the module does not. One
- * that was paid without the engine's mark was paid in bitcoin, whatever the
- * module says: the mark comes with the first units.
+ * before and not in this read, so that it may have failed since. A payment that
+ * began after a try had failed is the next one, which the module's answer was
+ * too early for. Once the engine calls the invoice paid, so may any try that
+ * the module does not. One that was paid without the engine's mark was paid in
+ * bitcoin, whatever the module says: the mark comes with the first units.
  */
-function isAnother({ phase, old }, { asset, status }) {
+function isAnother({ phase, old, updatedAt }, { asset, status, timestamp }) {
   if (status === "completed") return !asset || phase !== "paid";
   if (phase === "paid" || status === "failed") return false;
-  return asset ? old && phase === "failed" : old || phase !== "sending";
+  return asset ? phase === "failed" && (old || timestamp > updatedAt) : old || phase !== "sending";
 }
 /**
  * Folds the module's history into a read's rows, by row ID. The engine lists an
