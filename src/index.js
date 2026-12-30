@@ -5484,8 +5484,8 @@ export class WalletClient {
       this._switchStarts.delete(walletId);
     }
   }
-  async _startSwitch(walletId, { review: { id, gives, getsAbout: gets, feeSats }, until }) {
-    const reviewed = { id, phase: "uncertain", gives, gets, feeSats };
+  async _startSwitch(walletId, { review: { id, gives, getsAbout: gets, feeSats, feeFromBalanceSats }, until }) {
+    const reviewed = { id, phase: "uncertain", gives, gets, feeSats, feeFromBalanceSats };
     // A quote that was not used can come again. How its last start ended says
     // nothing about this one.
     if (this._knownSwitch(walletId, id)?.conversion.phase === "returned") this._switches.delete(walletId);

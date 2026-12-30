@@ -75,6 +75,8 @@ const MESSAGES = new Map([
   ["RATE_TOO_COARSE invoice", "This invoice is worth less than the smallest unit of the asset, so it cannot be paid with it."],
   ["SWITCH_IN_PROGRESS", "A switch is already under way. Wait until it is done."],
   ["SWITCH_NOTHING", "There is nothing in this wallet to switch."],
+  ["SWITCH_FEE_SHORT", "What this wallet holds does not pay the network fee of this switch. Receive a payment first, or try again when fees are lower."],
+  ["SWITCH_CHANGED", "The amount in this wallet has changed, so the switch did not start. Ask for its price again in two minutes."],
   ["SWITCH_BELOW_RESERVE", "One side of the channel holds too little for a switch. Send or receive a payment first."],
   ["SWITCH_BELOW_RESERVE wallet", "Your side of the channel holds too little bitcoin for a switch. Receive a payment first."],
   ["SWITCH_BELOW_RESERVE primary", "Your primary node's side of the channel holds too little bitcoin for a switch. Send a payment first."],
@@ -87,6 +89,8 @@ const MESSAGES = new Map([
   ["SWITCH_FAILED", NOT_MADE],
   ["PRIMARY_SHORT", "Your primary node does not have enough for this switch. Ask its operator."],
   ["PRIMARY_DECLINED", "Your wallet and your primary node did not agree on this switch. Try again, or ask the operator of your primary node."],
+  ["PRIMARY_OUTDATED", "Your primary node needs an update before this wallet can switch."],
+  ["WALLET_OUTDATED", "This wallet needs an update before it can switch."],
   ["BACKUP_MISSING", "This wallet has no backup, so it cannot switch to an asset."],
   ["UNPAID_INVOICES", "Invoices you made in the current unit that are still unpaid can no longer be paid after the switch."],
   ["starting", "The switch is starting."],
@@ -279,6 +283,7 @@ export function readConversion(value) {
     gives: readSide(value.gives, value),
     gets: readSide(value.gets, value) ?? readTarget(value.to),
     ...given("feeSats", countOrNull(value.feeSats)),
+    ...given("feeFromBalanceSats", countOrNull(value.feeFromBalanceSats)),
     ...given("txid", hexOrNull(value.txid)),
     ...given("confirmations", countOrNull(value.confirmations)),
     ...given("needed", countOrNull(value.needed)),
@@ -298,6 +303,7 @@ export function fillConversion(conversion, known) {
     gives: side("gives"),
     gets: side("gets"),
     ...given("feeSats", conversion.feeSats ?? known.feeSats ?? null),
+    ...given("feeFromBalanceSats", conversion.feeFromBalanceSats ?? known.feeFromBalanceSats ?? null),
     ...given("txid", conversion.txid ?? known.txid ?? null),
   };
 }
@@ -333,11 +339,14 @@ export function readQuote(value, to) {
   const getsAbout = readSide(value?.getsAbout);
   const feeSats = countOrNull(value?.feeSats);
   const expiresAt = countOrNull(value?.expiresAt);
+  // An earlier module does not say it.
+  const ownSats = value?.feeFromBalanceSats === undefined ? undefined : countOrNull(value.feeFromBalanceSats);
   const assetOf = (side) => side.unit?.assetId ?? null;
-  if ([id, amountOf(gives), amountOf(getsAbout), feeSats, expiresAt].includes(null)) return null;
+  if ([id, amountOf(gives), amountOf(getsAbout), feeSats, ownSats, expiresAt].includes(null) || ownSats > feeSats) return null;
   if (assetOf(getsAbout) !== to || assetOf(gives) === to) return null;
   return {
     id, to, gives, getsAbout, feeSats,
+    ...given("feeFromBalanceSats", ownSats ?? null),
     ...given("keepsSats", countOrNull(value.keepsSats)),
     ...given("receiveUnits", unitsOrNull(value.receiveUnits)),
     expiresAt,
