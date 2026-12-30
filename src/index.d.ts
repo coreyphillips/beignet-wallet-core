@@ -148,6 +148,8 @@ export interface Conversion {
   gives: ConversionSide | null;
   gets: ConversionSide | null;
   feeSats?: number;
+  /** Of that fee, what the wallet's own bitcoin in the channel pays. Absent when the wallet does not say it. */
+  feeFromBalanceSats?: number;
   txid?: string;
   confirmations?: number;
   /** The confirmations at which it is final. */
@@ -185,6 +187,12 @@ export interface ConversionReview {
   /** What the switch gets, about: the exact amount is agreed on at the start. */
   getsAbout: ConversionAmount;
   feeSats: number;
+  /**
+   * Of that fee, what the units do not cover on a switch to bitcoin: the
+   * wallet's own bitcoin in the channel pays it, so say it before the user
+   * agrees. 0 for any other switch, absent from a wallet of an earlier version.
+   */
+  feeFromBalanceSats?: number;
   /** Bitcoin that stays under the asset's units and comes back with them. */
   keepsSats?: number;
   /** What the wallet can receive in the asset right after the switch. */
