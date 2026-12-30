@@ -141,6 +141,25 @@ both("a quote is a review of what the switch gives, about what it gets, and what
   assert.deepEqual(asked(QUOTE).map(({ method, body }) => [method, body]), [["POST", { to: DOLLAR }], ["POST", { to: "bitcoin" }]]);
 });
 
+both("a review says what of the fee the wallet's own bitcoin pays, and the switch says it too", async (options) => {
+  const back = { gives: { assetId: DOLLAR, units: "120" }, getsAbout: { sats: 0 }, keepsSats: null, receiveUnits: null };
+  const wallet = await switching({ [QUOTE]: quoted({ ...back, feeFromBalanceSats: 300 }), [START]: lost(), [STATUS]: lost() }, options);
+  const { client, routes } = wallet;
+  const review = await client.quoteConversion({ to: null });
+  assert.deepEqual([review.getsAbout.sats, review.feeSats, review.feeFromBalanceSats], [0, 420, 300]);
+  // The person agreed to that part, so it stays with a switch nobody can answer for.
+  assert.equal((await client.convert(review)).feeFromBalanceSats, 300);
+  const switched = { gives: back.gives, gets: { sats: 5 } };
+  routes[STATUS] = status({ ...switched, phase: "agreeing", feeSats: null });
+  assert.equal((await client.getConversion(SWITCH)).feeFromBalanceSats, 300);
+  // And gives way to what the switch says of itself, also where that is nothing.
+  routes[STATUS] = status({ ...switched, phase: "agreeing", feeSats: 415, feeFromBalanceSats: 0 });
+  assert.equal((await client.getConversion(SWITCH)).feeFromBalanceSats, 0);
+  // A wallet of an earlier version does not say it, and neither does its review.
+  routes[QUOTE] = quoted(back);
+  assert.equal("feeFromBalanceSats" in (await client.quoteConversion({ to: null })), false);
+});
+
 both("a quote that leaves out a figure, or is for another switch, is no review", async (options) => {
   const { client, routes, asked } = await switching({}, options);
   for (const over of [
@@ -148,6 +167,8 @@ both("a quote that leaves out a figure, or is for another switch, is no review",
     { gives: null }, { gives: { sats: "300000" } }, { gives: { assetId: DOLLAR, units: "5" } },
     { getsAbout: null }, { getsAbout: { units: "178571" } }, { getsAbout: { assetId: DOLLAR, units: 178571 } },
     { getsAbout: { assetId: GOLD, units: "178571" } }, { getsAbout: { sats: 1 } },
+    // What comes out of the wallet's own bitcoin is part of the fee, and never more than all of it.
+    { feeFromBalanceSats: null }, { feeFromBalanceSats: "300" }, { feeFromBalanceSats: -1 }, { feeFromBalanceSats: 421 },
   ]) {
     routes[QUOTE] = quoted(over);
     await assert.rejects(client.quoteConversion({ to: DOLLAR }), { code: "INVALID_RESPONSE" }, JSON.stringify(over));
@@ -735,6 +756,7 @@ const CODES = [
   "PEER_GAVE_NO_PRICE", "QUOTE_EXPIRED", "QUOTE_CHANGED", "RATE_TOO_COARSE", "SERVICE_DRAINING", "SWITCH_NOTHING",
   "SWITCH_BELOW_RESERVE", "SWITCH_BUSY", "SWITCH_IN_PROGRESS", "SWITCH_UNFIT", "SWITCH_RECORDS", "SWITCH_PROOFS_TOO_BIG",
   "PRIMARY_SHORT", "PRIMARY_DECLINED", "SWITCH_NOT_OFFERED", "SWITCH_FEERATE", "CHANNEL_HELD", "SWITCH_FAILED", "BACKUP_MISSING",
+  "SWITCH_FEE_SHORT", "SWITCH_CHANGED", "PRIMARY_OUTDATED", "WALLET_OUTDATED",
 ];
 test("each phase and each code of a switch has a plain sentence of its own", () => {
   const general = assetMessage("SOMETHING_NEW");
