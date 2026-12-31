@@ -19,6 +19,7 @@ export const unitsOrNull = (value) =>
 const countOrNull = (value) => (Number.isSafeInteger(value) && value >= 0 ? value : null);
 const codeOrNull = (value) =>
   typeof value === "string" && /^[A-Z][A-Z0-9_]{1,63}$/.test(value) ? value : null;
+const rateOrNull = (value) => (Number.isFinite(value) && value > 0 ? value : null);
 const given = (key, value) => (value === null ? {} : { [key]: value });
 /** The rows of an answer: the answer itself, or its list by that name. */
 export const listOf = (value, key) => [value, value?.[key]].find(Array.isArray) ?? [];
@@ -27,20 +28,23 @@ export const listOf = (value, key) => [value, value?.[key]].find(Array.isArray) 
  * here, which can be hours off: each is as far ahead as the module's own `now`
  * says, from when it was asked for. A long way ends a price early that way, and
  * never late. `until` is that end on the steady clock. A module that does not
- * say its time is taken to have the one here.
+ * say its time is taken to have the one here. A switch beside what the wallet
+ * holds has times of its own.
  */
 export function byClockHere(answer, asked) {
   const now = countOrNull(answer?.now);
   const off = now === null ? 0 : Math.floor(asked.now) - now;
   const times = {};
-  for (const name of ["now", "expiresAt", "retryAt"])
+  for (const name of ["now", "expiresAt", "retryAt", "since"])
     if (countOrNull(answer?.[name]) !== null) times[name] = answer[name] + off;
+  if (answer?.conversion) times.conversion = byClockHere(answer.conversion, asked);
   if (times.expiresAt !== undefined) times.until = asked.steady + times.expiresAt - asked.now;
   return Object.keys(times).length ? { ...answer, ...times } : answer;
 }
 
 const NOT_MADE = "The switch was not made. Nothing was traded.";
 const FULL_FOR_TODAY = "That is over your primary node's limit for the day.";
+const WHEN_LOWER = "Try again when fees are lower.";
 // One sentence for each code an app can meet and each phase of a switch. The
 // module's own text is never shown: it can hold what another node wrote.
 const MESSAGES = new Map([
@@ -91,6 +95,19 @@ const MESSAGES = new Map([
   ["PRIMARY_DECLINED", "Your wallet and your primary node did not agree on this switch. Try again, or ask the operator of your primary node."],
   ["PRIMARY_OUTDATED", "Your primary node needs an update before this wallet can switch."],
   ["WALLET_OUTDATED", "This wallet needs an update before it can switch."],
+  ["WALLET_UNSUPPORTED", "This wallet was not made for assets. Only a new one can hold them."],
+  ["SWITCH_BELOW_LIMIT", "This wallet has too little for a switch to an asset. A payment to it can change that."],
+  ["SWITCH_ABOVE_LIMIT", "This wallet has too much for one switch to an asset. Pay some of it out first."],
+  ["SWITCH_FEE_HIGH", `The network fee is more than a tenth of what this switch moves. ${WHEN_LOWER}`],
+  ["ASSET_NOT_TAKEN", "This asset cannot be held on this network. Ask the operator of your primary node."],
+  ["ONE_ASSET_ONLY", "Your primary node can sell only one asset."],
+  ["PRIMARY_FULL", "The wallets of your primary node hold about as much together as they may for now. Try again later, or ask its operator."],
+  ["WALLET_NOT_NAMED", "Your primary node sells assets only to wallets that its operator has named. Ask the operator to name this one."],
+  ["CHAIN_NO_ANSWER", "The Bitcoin server of this wallet does not give what it needs to check blocks. If this stays so, use another server."],
+  ["CHAIN_SILENT", "The newest block that this wallet knows is more than a day old. If this stays so, use another Bitcoin server."],
+  ["CLOSE_BUSY", "A switch of this channel is still being signed, so the channel cannot be closed right now. Try again in a few minutes."],
+  ["EXIT_COIN_SHORT", "The end of the channel needs a confirmed coin of this wallet that pays more for it. Send some bitcoin to this wallet."],
+  ["EXIT_FEES_HIGH", "Blocks cost much now. The end of the channel goes on by itself once they cost less."],
   ["BACKUP_MISSING", "This wallet has no backup, so it cannot switch to an asset."],
   ["UNPAID_INVOICES", "Invoices you made in the current unit that are still unpaid can no longer be paid after the switch."],
   ["starting", "The switch is starting."],
@@ -124,11 +141,36 @@ const MESSAGES = new Map([
 /** What a code or a phase means, in plain words. One this package does not know gets a general sentence. */
 export const assetMessage = (code) =>
   MESSAGES.get(code) ?? "The wallet could not do this with its assets. Try again later.";
+/** The fee of a switch that is high for what it moves, and the rate that asks for the same price all the same. */
+export const readHighFee = (details) => ({
+  ...given("feeSats", countOrNull(details?.feeSats)),
+  ...given("satPerVbyte", rateOrNull(details?.satPerVbyte)),
+});
+const satsText = (amount) => `${amount.toLocaleString("en-US")} sats`;
+/** The least and the most that one switch to an asset may give, where the network limits that. */
+function limitsOrNull(value) {
+  const [leastSats, mostSats] = [countOrNull(value?.leastSats), countOrNull(value?.mostSats)];
+  return leastSats === null || mostSats === null ? null : { leastSats, mostSats };
+}
+/** Which bound a switch would pass, in figures. An offer can be a little less than what the wallet would give, and is then the one that passes it. */
+function pastLimit(code, details) {
+  const limits = limitsOrNull(details?.limits);
+  if (!limits) return null;
+  const sats = countOrNull(details.givesAbout?.sats);
+  const would = (passes) => (sats !== null && passes ? `, and this one would give about ${satsText(sats)}` : "");
+  return code === "SWITCH_BELOW_LIMIT"
+    ? `A switch to an asset takes at least ${satsText(limits.leastSats)}${would(sats < limits.leastSats)}. A payment to this wallet can change that.`
+    : `A switch to an asset takes at most ${satsText(limits.mostSats)}${would(sats > limits.mostSats)}. Pay some of it out first.`;
+}
 /**
- * The same, and more to the point where `details` say what is meant, or until
- * when. The wait is counted from the time that they name themselves, or `now`.
+ * The same, and more to the point where `details` say what is meant, how much,
+ * or until when. The wait is counted from the time that they name themselves,
+ * or `now`.
  */
 export function refusalMessage(code, details, now = Date.now()) {
+  if (code === "SWITCH_BELOW_LIMIT" || code === "SWITCH_ABOVE_LIMIT") return pastLimit(code, details) ?? assetMessage(code);
+  if (code === "SWITCH_FEE_HIGH" && countOrNull(details?.feeSats) !== null)
+    return `The network fee of this switch is ${satsText(details.feeSats)} now. That is more than a tenth of what it moves. ${WHEN_LOWER}`;
   if (code === "PRIMARY_DAILY_LIMIT" && countOrNull(details?.retryAt) !== null) {
     // That day is not the one here, so its end is said as a wait: at most a day, whatever the clocks say.
     const hours = Math.min(24, Math.max(1, Math.ceil((details.retryAt - (countOrNull(details.now) ?? now)) / 3600000)));
@@ -263,9 +305,11 @@ function readTarget(to) {
 /** The ID of a quote, which is also that of the act it starts. */
 export const idOrNull = (value) =>
   typeof value === "string" && /^[A-Za-z0-9_-]{8,128}$/.test(value) ? value : null;
-/** How a switch stands: its phase, and why it is held or was not made where that is known. */
+/** What a switch under way can wait for beside its blocks. */
+const WAITS_FOR = new Set(["CHAIN_NO_ANSWER", "CHAIN_SILENT"]);
+/** How a switch stands: its phase, and why it is held, waits or was not made where that is known. */
 function switchMessage(phase, held, reason) {
-  const why = held ? "CHANNEL_HELD" : SWITCH_STATUS.get(phase) === "failed" ? reason : null;
+  const why = held ? "CHANNEL_HELD" : SWITCH_STATUS.get(phase) === "failed" || WAITS_FOR.has(reason) ? reason : null;
   return [...new Set([MESSAGES.get(phase), MESSAGES.get(why)])].filter(Boolean).join(" ");
 }
 /**
@@ -276,19 +320,22 @@ function switchMessage(phase, held, reason) {
 export function readConversion(value) {
   if (!value || typeof value !== "object") return null;
   const phase = SWITCH_STATUS.has(value.phase) ? value.phase : "uncertain";
+  const reason = codeOrNull(value.reason);
   return {
     ...given("id", idOrNull(value.id)),
     phase,
-    message: switchMessage(phase, value.held === true, codeOrNull(value.reason)),
+    message: switchMessage(phase, value.held === true, reason),
     gives: readSide(value.gives, value),
     gets: readSide(value.gets, value) ?? readTarget(value.to),
     ...given("feeSats", countOrNull(value.feeSats)),
     ...given("feeFromBalanceSats", countOrNull(value.feeFromBalanceSats)),
+    ...given("satPerVbyte", rateOrNull(value.satPerVbyte)),
     ...given("txid", hexOrNull(value.txid)),
     ...given("confirmations", countOrNull(value.confirmations)),
     ...given("needed", countOrNull(value.needed)),
     ...(value.held === true ? { held: true } : {}),
-    ...given("reason", codeOrNull(value.reason)),
+    ...given("reason", reason),
+    ...(reason ? given("since", countOrNull(value.since)) : {}),
     ...given("at", countOrNull(value.at)),
   };
 }
@@ -325,6 +372,8 @@ export function readCheck(value, now) {
   return {
     can: !stopped,
     ...(stopped ? { reason, message: refusalMessage(reason, value, now), ...given("retryAt", countOrNull(value.retryAt)) } : {}),
+    ...given("limits", limitsOrNull(value.limits)),
+    ...(countOrNull(value.givesAbout?.sats) === null ? {} : { givesAbout: readSide(value.givesAbout) }),
     warnings: readWarnings(value),
   };
 }
@@ -346,6 +395,7 @@ export function readQuote(value, to) {
   if (assetOf(getsAbout) !== to || assetOf(gives) === to) return null;
   return {
     id, to, gives, getsAbout, feeSats,
+    ...given("limits", limitsOrNull(value.limits)),
     ...given("feeFromBalanceSats", ownSats ?? null),
     ...given("keepsSats", countOrNull(value.keepsSats)),
     ...given("receiveUnits", unitsOrNull(value.receiveUnits)),
@@ -447,7 +497,8 @@ export function mergeAssetHistory(rows, history) {
   for (const entry of entries) {
     let row;
     if (entry.kind === "switch") {
-      const conversion = readConversion(entry);
+      // The times of these rows are the module's own, and nothing beside them says what its clock is.
+      const conversion = readConversion({ ...entry, since: null });
       if (conversion.id) row = switchRow(conversion);
     } else if (entry.kind === "send" || entry.kind === "receive") {
       const hash = hexOrNull(entry.paymentHash ?? (entry.kind === "send" ? entry.id : null));

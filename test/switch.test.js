@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { DEMO_ASSETS, DemoWalletClient, WalletClient, assetMessage } from "../src/index.js";
+import { DEMO_ASSETS, DemoWalletClient, WalletClient, assetMessage, refusalMessage } from "../src/index.js";
 import {
   DOLLAR, GOLD, NOW, SWITCH, TXID,
   appStore, asUnit, assetWallet, both, dollar, holdsBitcoin, lost, quoted, refusal, settle, state, status,
@@ -91,6 +91,82 @@ both("a switch says that unpaid invoices cannot be paid after it, however many t
     const shown = [{ code: "UNPAID_INVOICES", message, ...count }];
     assert.deepEqual(await client.canConvert(DOLLAR), { can: true, warnings: shown });
     assert.deepEqual((await client.quoteConversion({ to: DOLLAR })).warnings, shown);
+  }
+});
+
+const LIMITS = { leastSats: 100000, mostSats: 200000 };
+both("on a network with limits a wallet reads what a switch may give and about what it would, and nothing that does not read", async (options) => {
+  const { client, routes } = await switching({}, options);
+  const [check, price] = [{ can: true, reason: null, needs: null, warnings: [] }, quoted()];
+  const given = { limits: LIMITS, givesAbout: { sats: 153000 } };
+  routes[CHECK] = { ...check, limits: { ...LIMITS, note: FOREIGN }, givesAbout: { sats: 153000, note: FOREIGN } };
+  routes[QUOTE] = { ...price, limits: { ...LIMITS, note: FOREIGN } };
+  assert.deepEqual(await client.canConvert(DOLLAR), { can: true, limits: LIMITS, givesAbout: { unit: null, sats: 153000 }, warnings: [] });
+  assert.deepEqual((await client.quoteConversion({ to: DOLLAR })).limits, LIMITS);
+  // Where nothing is limited the wallet says null, and one of an earlier version says nothing.
+  const wrong = [null, FOREIGN, {}, [], 5, { leastSats: 100000 }, { leastSats: "100000", mostSats: 200000 }, { leastSats: -1, mostSats: 200000 }];
+  for (const limits of [undefined, ...wrong]) {
+    routes[CHECK] = { ...check, limits, givesAbout: given.givesAbout };
+    routes[QUOTE] = { ...price, limits };
+    assert.deepEqual(await client.canConvert(DOLLAR), { can: true, givesAbout: { unit: null, sats: 153000 }, warnings: [] });
+    assert.equal("limits" in await client.quoteConversion({ to: DOLLAR }), false);
+  }
+  for (const givesAbout of [undefined, null, FOREIGN, {}, { sats: "153000" }, { sats: -1 }, { sats: 0.5 }, { units: "5", assetId: DOLLAR }]) {
+    routes[CHECK] = { ...check, limits: LIMITS, givesAbout };
+    assert.deepEqual(await client.canConvert(DOLLAR), { can: true, limits: LIMITS, warnings: [] });
+  }
+});
+
+both("a bound that a switch would pass is named with what helps", async (options) => {
+  const { client, routes } = await switching({}, options);
+  const [least, most] = ["at least 100,000 sats", "at most 200,000 sats"];
+  const [below, above] = ["A payment to this wallet can change that.", "Pay some of it out first."];
+  const say = async (reason, over) => {
+    routes[CHECK] = { can: false, reason, limits: LIMITS, givesAbout: null, needs: null, warnings: [], ...over };
+    const check = await client.canConvert(DOLLAR);
+    // An app can say it again with what it has: the check of this package, or the module's own answer.
+    for (const details of [check, routes[CHECK]]) assert.equal(refusalMessage(reason, details), check.message);
+    return check.message;
+  };
+  assert.equal(await say("SWITCH_BELOW_LIMIT", { givesAbout: { sats: 98300 } }),
+    `A switch to an asset takes ${least}, and this one would give about 98,300 sats. ${below}`);
+  assert.equal(await say("SWITCH_ABOVE_LIMIT", { givesAbout: { sats: 212000 } }),
+    `A switch to an asset takes ${most}, and this one would give about 212,000 sats. ${above}`);
+  // Without the amount, and with one that is inside of the bound: the primary's price was what passed it.
+  for (const givesAbout of [null, undefined, { sats: FOREIGN }, { sats: 150000 }]) {
+    assert.equal(await say("SWITCH_BELOW_LIMIT", { givesAbout }), `A switch to an asset takes ${least}. ${below}`);
+    assert.equal(await say("SWITCH_ABOVE_LIMIT", { givesAbout }), `A switch to an asset takes ${most}. ${above}`);
+  }
+  for (const code of ["SWITCH_BELOW_LIMIT", "SWITCH_ABOVE_LIMIT"]) {
+    assert.equal(await say(code, { limits: null, givesAbout: { sats: 5 } }), assetMessage(code));
+    routes[QUOTE] = said(code);
+    await assert.rejects(client.quoteConversion({ to: DOLLAR }), { code, message: assetMessage(code) });
+  }
+});
+
+both("a fee that is high for the amount is told, and its rate asks for the same price all the same", async (options) => {
+  const { client, asked, routes } = await switching({
+    [QUOTE]: ({ satPerVbyte }) => (satPerVbyte === 37.5 ? quoted({ feeSats: 22500 })
+      : said("SWITCH_FEE_HIGH", { details: { feeSats: 22500, satPerVbyte: 37.5, retryAt: NOW + 60000, now: NOW, note: FOREIGN } })),
+  }, options);
+  const refused = await client.quoteConversion({ to: DOLLAR }).catch((error) => error);
+  const message = "The network fee of this switch is 22,500 sats now. That is more than a tenth of what it moves. Try again when fees are lower.";
+  assert.deepEqual([refused.code, refused.message, refused.feeSats, refused.satPerVbyte, refused.retryAt],
+    ["SWITCH_FEE_HIGH", message, 22500, 37.5, NOW + 60000]);
+  assert.equal(refusalMessage(refused.code, refused), message);
+  silent(refused);
+  const review = await client.quoteConversion({ to: DOLLAR, satPerVbyte: refused.satPerVbyte });
+  assert.equal(review.feeSats, 22500);
+  assert.equal((await client.convert(review)).id, review.id);
+  // One that names no rate leaves it to the wallet, as before.
+  for (const satPerVbyte of [undefined, null]) await assert.rejects(client.quoteConversion({ to: null, satPerVbyte }), { code: "SWITCH_FEE_HIGH" });
+  assert.deepEqual(asked(QUOTE).map(({ body }) => body),
+    [{ to: DOLLAR }, { to: DOLLAR, satPerVbyte: 37.5 }, { to: "bitcoin" }, { to: "bitcoin" }]);
+  for (const details of [undefined, {}, { feeSats: FOREIGN, satPerVbyte: FOREIGN }, { feeSats: -1, satPerVbyte: 0 }]) {
+    routes[QUOTE] = said("SWITCH_FEE_HIGH", { details });
+    const error = await client.quoteConversion({ to: DOLLAR }).catch((problem) => problem);
+    assert.equal(error.message, assetMessage("SWITCH_FEE_HIGH"));
+    assert.deepEqual([error.feeSats, error.satPerVbyte], [undefined, undefined]);
   }
 });
 
@@ -756,7 +832,9 @@ const CODES = [
   "PEER_GAVE_NO_PRICE", "QUOTE_EXPIRED", "QUOTE_CHANGED", "RATE_TOO_COARSE", "SERVICE_DRAINING", "SWITCH_NOTHING",
   "SWITCH_BELOW_RESERVE", "SWITCH_BUSY", "SWITCH_IN_PROGRESS", "SWITCH_UNFIT", "SWITCH_RECORDS", "SWITCH_PROOFS_TOO_BIG",
   "PRIMARY_SHORT", "PRIMARY_DECLINED", "SWITCH_NOT_OFFERED", "SWITCH_FEERATE", "CHANNEL_HELD", "SWITCH_FAILED", "BACKUP_MISSING",
-  "SWITCH_FEE_SHORT", "SWITCH_CHANGED", "PRIMARY_OUTDATED", "WALLET_OUTDATED",
+  "SWITCH_FEE_SHORT", "SWITCH_CHANGED", "PRIMARY_OUTDATED", "WALLET_OUTDATED", "WALLET_UNSUPPORTED", "SWITCH_BELOW_LIMIT",
+  "SWITCH_ABOVE_LIMIT", "SWITCH_FEE_HIGH", "PRIMARY_FULL", "ONE_ASSET_ONLY", "ASSET_NOT_TAKEN", "WALLET_NOT_NAMED",
+  "CHAIN_NO_ANSWER", "CHAIN_SILENT", "CLOSE_BUSY", "EXIT_COIN_SHORT", "EXIT_FEES_HIGH",
 ];
 test("each phase and each code of a switch has a plain sentence of its own", () => {
   const general = assetMessage("SOMETHING_NEW");
@@ -792,6 +870,24 @@ both("a switch says how it stands in one or two sentences, and keeps a code nobo
   silent(foreign);
   // A reason beside a switch that still runs is not why it ended.
   assert.equal((await saying({ phase: "agreeing", reason: "SWITCH_BUSY" })).message, assetMessage("agreeing"));
+  // One that waits for the wallet's Bitcoin server says so.
+  for (const reason of ["CHAIN_NO_ANSWER", "CHAIN_SILENT"])
+    assert.equal((await saying({ phase: "confirming", reason })).message, `${assetMessage("confirming")} ${assetMessage(reason)}`);
+});
+
+both("a switch says its fee rate and since when it waits, and nothing that does not read", async (options) => {
+  const wallet = await switching({}, options);
+  const reading = async (over) => {
+    wallet.routes[STATUS] = status({ phase: "confirming", ...over });
+    const { reason, since, satPerVbyte } = await wallet.client.getConversion(SWITCH);
+    return [reason, since, satPerVbyte];
+  };
+  const waits = { reason: "CHAIN_SILENT", since: NOW - 60000 };
+  assert.deepEqual(await reading({ ...waits, satPerVbyte: 1.5 }), ["CHAIN_SILENT", NOW - 60000, 1.5]);
+  // Without a reason there is nothing that it has had since then.
+  assert.deepEqual(await reading({ ...waits, reason: null, satPerVbyte: 7 }), [undefined, undefined, 7]);
+  for (const wrong of [undefined, null, FOREIGN, -1, {}])
+    assert.deepEqual(await reading({ ...waits, since: wrong, satPerVbyte: wrong }), ["CHAIN_SILENT", undefined, undefined]);
 });
 
 // The preview.

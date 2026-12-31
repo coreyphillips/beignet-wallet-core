@@ -13,6 +13,7 @@ import {
   type Activity,
   type AssetUnit,
   type Conversion,
+  type ConversionLimits,
   type ConversionReview,
   type FeeRates,
   type FundingHold,
@@ -130,8 +131,13 @@ async function verifyContract(
     refusalMessage("PRIMARY_DAILY_LIMIT", new WalletError("", "PRIMARY_DAILY_LIMIT")),
     refusalMessage("PRIMARY_DAILY_LIMIT", { retryAt: 3600000, now: 0 }),
     refusalMessage("SWITCH_BELOW_RESERVE", { needs: { side: "wallet" }, retryAt: null, now: null }, 0),
+    refusalMessage("SWITCH_BELOW_LIMIT", { limits: { leastSats: 1, mostSats: 2 }, givesAbout: { sats: 0 } }),
   ];
-  const price: ConversionReview = await client.quoteConversion({ to: null });
+  const bounds: ConversionLimits | undefined = check.limits;
+  const about: number | undefined = check.givesAbout?.sats;
+  const price: ConversionReview = await client.quoteConversion({ to: null }).catch((error: WalletError) =>
+    client.quoteConversion({ to: null, satPerVbyte: error.satPerVbyte }));
+  const least: number | undefined = (price.limits ?? bounds)?.leastSats;
   const pays: string =
     price.gives.unit === null ? String(price.gives.sats) : formatUnits(price.gives.units, price.gives.unit.decimals);
   const switched: Conversion = await client.convert(price);
@@ -156,6 +162,8 @@ async function verifyContract(
   void again;
   void why;
   void waits;
+  void about;
+  void least;
   void pays;
   void stands;
   void holdsAssets;
