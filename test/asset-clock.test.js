@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import * as core from "../src/index.js";
-import { DOLLAR, NOW, appStore, assetWallet, both, lost, quoted, refusal, status } from "./asset-fixture.js";
+import { DOLLAR, NOW, appStore, assetWallet, both, lost, quoted, refusal, state, status } from "./asset-fixture.js";
 import { AssetModule } from "./asset-module.js";
 
 // The clock of a phone can be hours off, and can be set while an app is open.
@@ -194,6 +194,29 @@ both("when to come back is said by the phone's clock, and the wait as the wallet
     assert.deepEqual(await client.canConvert(null), { can: false, reason, ...said, warnings: [] });
     routes[CHECK] = { can: true, reason: null, needs: null, retryAt: null, now: null, warnings: [] };
     assert.deepEqual(await client.canConvert(null), { can: true, warnings: [] });
+  }
+});
+
+both("since when a switch waits is said by the phone's clock", async (options, t) => {
+  const phone = phoneOf(t);
+  for (const ahead of CLOCKS) {
+    phone.ahead = ahead;
+    const { client, routes, price } = appOn(phone, options);
+    const trade = await price();
+    const { now } = phone.clock;
+    const waits = { phase: "confirming", reason: "CHAIN_NO_ANSWER", since: now - 3 * HOUR };
+    const begin = routes[START];
+    routes[START] = (body) => ({ ...begin(body), ...waits });
+    // The answer to a start can be a repeated one, with the time of the first.
+    const started = await client.convert(trade);
+    assert.deepEqual([started.reason, "since" in started], [waits.reason, false]);
+    routes[STATUS] = status({ id: trade.id, ...waits, now });
+    assert.equal((await client.getConversion(trade.id)).since, Date.now() - 3 * HOUR);
+    // The state of the wallet says it too, and is all there is while the switch itself does not read.
+    routes[STATUS] = lost();
+    routes["/x/assets/state"] = state({ conversion: { ...status({ id: trade.id, ...waits }), now } });
+    const { conversion } = await client.snapshot();
+    assert.deepEqual([conversion.reason, conversion.since], [waits.reason, Date.now() - 3 * HOUR]);
   }
 });
 

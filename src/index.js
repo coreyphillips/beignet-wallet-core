@@ -62,6 +62,7 @@ import {
   readAssetPart,
   readCheck,
   readConversion,
+  readHighFee,
   readPayment,
   readPaymentQuote,
   readQuote,
@@ -2239,6 +2240,7 @@ export class WalletClient {
       throw Object.assign(new WalletError(refusalMessage(code, details, this._now()), code, status), {
         ...(refusal ? { refused: true } : {}),
         ...(Number.isSafeInteger(details?.retryAt) ? { retryAt: details.retryAt } : {}),
+        ...readHighFee(details),
       });
     }
   }
@@ -2390,7 +2392,9 @@ export class WalletClient {
   }
   /** What the module says of one switch. An answer about another one is none. */
   async _askSwitch(walletId, id, path = `/switch/status?id=${id}`, options = {}) {
-    const row = { conversion: readConversion(await this._asset(path, { ...options, walletId })) };
+    const answer = await this._asset(path, { ...options, walletId });
+    // Nothing is counted from the answer to a start: it can be one of hours ago.
+    const row = { conversion: readConversion(options.headers ? { ...answer, since: null } : answer) };
     requires(row.conversion?.id === id, assetMessage("INVALID_RESPONSE"), "INVALID_RESPONSE");
     nameAssets([row], this._knownAssets);
     return row.conversion;
@@ -5433,12 +5437,18 @@ export class WalletClient {
     requires(check, assetMessage("INVALID_RESPONSE"), "INVALID_RESPONSE");
     return check;
   }
-  /** The price of a switch, as the review that `convert` takes. */
-  async quoteConversion({ to } = {}) {
+  /**
+   * The price of a switch, as the review that `convert` takes. A fee above a
+   * tenth of the amount can be refused with SWITCH_FEE_HIGH. Asked again with
+   * the `satPerVbyte` of that error, the switch has its price.
+   */
+  async quoteConversion({ to, satPerVbyte } = {}) {
     const target = switchTarget(to);
     const epoch = this._epoch;
     await this._requireAssets();
-    const answer = await this._asset("/switch/quote", { body: { to: target ?? "bitcoin" }, readOnly: true });
+    const answer = await this._asset("/switch/quote", {
+      body: { to: target ?? "bitcoin", ...(satPerVbyte == null ? {} : { satPerVbyte }) }, readOnly: true,
+    });
     this._assertEpoch(epoch);
     const review = readQuote(answer, target);
     requires(review, assetMessage("INVALID_RESPONSE"), "INVALID_RESPONSE");

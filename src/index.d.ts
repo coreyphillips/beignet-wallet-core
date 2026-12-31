@@ -150,15 +150,24 @@ export interface Conversion {
   feeSats?: number;
   /** Of that fee, what the wallet's own bitcoin in the channel pays. Absent when the wallet does not say it. */
   feeFromBalanceSats?: number;
+  /** The fee rate it goes by, which can be a fraction. */
+  satPerVbyte?: number;
   txid?: string;
   confirmations?: number;
   /** The confirmations at which it is final. */
   needed?: number;
   /** The channel is held beside the switch, until the wallet has checked it. */
   held?: true;
-  /** The code of what stopped it, for `assetMessage`. */
+  /** The code of what stopped it, or of what it waits for beside its blocks, for `assetMessage`. */
   reason?: string;
+  /** Since when it has that reason, in milliseconds since 1970 by this device's clock, where the wallet says so. */
+  since?: number;
   at?: number;
+}
+/** The least and the most that one switch to an asset may give, on a network that limits it. */
+export interface ConversionLimits {
+  leastSats: number;
+  mostSats: number;
 }
 /** Something the user should read before a switch. */
 export interface ConversionWarning {
@@ -175,6 +184,10 @@ export interface ConversionCheck {
   message?: string;
   /** When to ask again, in milliseconds since 1970 by this device's clock, where the wallet can tell. */
   retryAt?: number;
+  /** What a switch to the asset may give. Absent where nothing limits it, as on every way back to bitcoin. */
+  limits?: ConversionLimits;
+  /** About what it would give now, its fee included. Absent when the wallet does not say it. */
+  givesAbout?: { unit: null; sats: number };
   warnings: ConversionWarning[];
 }
 /** What a switch costs. `convert` takes it once, unchanged and before `expiresAt`. */
@@ -187,6 +200,8 @@ export interface ConversionReview {
   /** What the switch gets, about: the exact amount is agreed on at the start. */
   getsAbout: ConversionAmount;
   feeSats: number;
+  /** What this network allows `gives` to be. Absent where nothing limits it, as on every way back to bitcoin. */
+  limits?: ConversionLimits;
   /**
    * Of that fee, what the units do not cover on a switch to bitcoin: the
    * wallet's own bitcoin in the channel pays it, so say it before the user
@@ -830,7 +845,12 @@ export interface WalletClientInterface {
   listAssets(): Promise<AssetUnit[]>;
   /** Whether the wallet can switch to an asset by its ID, or to bitcoin with null. */
   canConvert(to: string | null): Promise<ConversionCheck>;
-  quoteConversion(input: { to: string | null }): Promise<ConversionReview>;
+  /**
+   * What the switch costs. Where its fee is more than a tenth of what it moves,
+   * a wallet can refuse it with SWITCH_FEE_HIGH. The error then has the fee and
+   * its rate, and the same price is given once that rate is named here.
+   */
+  quoteConversion(input: { to: string | null; satPerVbyte?: number | null }): Promise<ConversionReview>;
   /**
    * Starts the reviewed switch: a money call, made once and never repeated. An
    * error says that this call started nothing, and SWITCH_IN_PROGRESS that a
@@ -851,6 +871,9 @@ export class WalletError extends Error {
   status?: number;
   /** When to try again, in milliseconds since 1970 by this device's clock, where the asset module says so. */
   retryAt?: number;
+  /** With SWITCH_FEE_HIGH, the fee of the switch and the rate that `quoteConversion` takes. */
+  feeSats?: number;
+  satPerVbyte?: number;
   constructor(message: string, code?: string, status?: number);
 }
 /**
@@ -905,7 +928,7 @@ export class WalletClient implements WalletClientInterface {
   setPrimariesThreshold(sats: number | null): Promise<PrimariesPolicy>;
   listAssets(): Promise<AssetUnit[]>;
   canConvert(to: string | null): Promise<ConversionCheck>;
-  quoteConversion(input: { to: string | null }): Promise<ConversionReview>;
+  quoteConversion(input: { to: string | null; satPerVbyte?: number | null }): Promise<ConversionReview>;
   convert(review: ConversionReview): Promise<Conversion>;
   getConversion(id: string): Promise<Conversion>;
   startWallet(): Promise<void>;
@@ -962,7 +985,7 @@ export class DemoWalletClient implements WalletClientInterface {
   setPrimariesThreshold(sats: number | null): Promise<PrimariesPolicy>;
   listAssets(): Promise<AssetUnit[]>;
   canConvert(to: string | null): Promise<ConversionCheck>;
-  quoteConversion(input: { to: string | null }): Promise<ConversionReview>;
+  quoteConversion(input: { to: string | null; satPerVbyte?: number | null }): Promise<ConversionReview>;
   convert(review: ConversionReview): Promise<Conversion>;
   getConversion(id: string): Promise<Conversion>;
   startWallet(): Promise<void>;
@@ -990,15 +1013,23 @@ export function formatUnits(units: string, decimals: number | null): string;
 /** What a code of the asset part, or a phase of a switch, means in plain words. One that is not known gets a general sentence. */
 export function assetMessage(code: string): string;
 /**
- * The same, and more to the point where `details` say what is meant, or until
- * when: an error or a `ConversionCheck` of this package, or what the asset
- * module said beside its code, as it came. A wait is counted from the `now` in
- * them, which is the wallet's own time, or else from the last argument, which
- * is `Date.now()` when left out.
+ * The same, and more to the point where `details` say what is meant, how much,
+ * or until when: an error or a `ConversionCheck` of this package, or what the
+ * asset module said beside its code, as it came. A wait is counted from the
+ * `now` in them, which is the wallet's own time, or else from the last
+ * argument, which is `Date.now()` when left out.
  */
 export function refusalMessage(
   code: string,
-  details?: { retryAt?: number | null; now?: number | null; phase?: string; needs?: { side?: string } | null } | null,
+  details?: {
+    retryAt?: number | null;
+    now?: number | null;
+    phase?: string;
+    needs?: { side?: string } | null;
+    limits?: { leastSats: number; mostSats: number } | null;
+    givesAbout?: { sats: number } | null;
+    feeSats?: number | null;
+  } | null,
   now?: number,
 ): string;
 export function validatePrimaryUri(input: string): string;
