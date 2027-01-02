@@ -66,7 +66,7 @@ const actions = {
   receiveQuote: [invoice, { ...invoice, ...timed, openingFeeUnits: "3", netUnits: "17", invoiceSats: 10, opensChannel: true }],
   receive: [{ quoteId, description: "Coffee" }, receive],
   receiveStatus: [{ paymentHash }, receive],
-  sendQuote: [{ assetId: a, request }, { ...timed, ...send, carrierSats: 1 }],
+  sendQuote: [{ assetId: a, request }, { ...timed, ...invoice, paymentHash, feeUnits: "2", totalUnits: "22", sats: 10, carrierSats: 1 }],
   send: [spend, send],
   sendStatus: [{ paymentHash }, { ...send, phase: "uncertain" }],
   chainQuote: [{ assetId: a, address: "taprt1example", satsPerVbyte: 1.5 }, chainQuote],
@@ -81,7 +81,7 @@ test("paired calls have a closed vocabulary, one body at most and the caller's s
     const args = input ? [input] : [];
     const action = "asset" + method[0].toUpperCase() + method.slice(1);
     const answer = await client(reply, undefined, calls)[method](...args, signal);
-    assert.deepEqual(calls, [{ payload: { op: "wallet", units: 1, action, args }, signal }]);
+    assert.deepEqual(calls, [{ payload: { ...profile, op: "wallet", units: 1, action, args }, signal }]);
     if (reply.phase) assert.equal(answer.phase, reply.phase);
     if (reply.quoteId) assert.equal(answer.quoteId, quoteId);
     if (reply.id) assert.equal(answer.id, quoteId);
@@ -185,7 +185,6 @@ test("the quote fixes the asset, amount direction and full cost", async () => {
     ["holdQuote", { assetId: a }, { ...actions.holdQuote[1], assetId: b }],
     ["sendQuote", { assetId: a, request }, { ...good, totalUnits: "21" }],
     ["sendQuote", { assetId: b, request }, good],
-    ["sendQuote", { assetId: a, request, amountUnits: "21" }, good],
     ["receiveQuote", invoice, { ...receiveQuote, netUnits: "20" }],
     ["receiveQuote", invoice, { ...receiveQuote, assetId: b }],
     ["swapQuote", { from: a, to: b, gives: "9" }, { ...timed, ...trade }],
@@ -205,7 +204,6 @@ test("the quote fixes the asset, amount direction and full cost", async () => {
     ["receive", { quoteId: b }, receive],
     ["chainSend", { quoteId, maxFeeSats: 1 }, chainSend],
   ]) await assert.rejects(client(reply)[method](input), { code: "RESULT_UNCERTAIN" });
-  assert.equal((await client({ ...chainQuote, replaces: b }).chainQuote({ again: b })).units, max);
   assert.equal((await client({ ...send, preimage: b }).sendStatus({ paymentHash })).preimage, undefined);
 });
 
@@ -283,4 +281,48 @@ test("history rejects mixed units, keeps requests, lost payments and ambiguous s
   }
   await assert.rejects(client(page({ ...ordinary, phase: "paid" })).history({ unit: b }), { code: "INVALID_RESPONSE" });
   await assert.rejects(client(page({ ...ordinary, phase: "paid" })).history({ unit: "bitcoin" }), { code: "INVALID_RESPONSE" });
+});
+
+test("quotes report the invoice's rounded amount and any replaced on-chain send", async () => {
+  const rounded = await client(actions.sendQuote[1]).sendQuote({ assetId: a, request, amountUnits: "21" });
+  assert.equal(rounded.amountUnits, "20");
+  const replaced = await client({ ...chainQuote, replaces: b }).chainQuote(actions.chainQuote[0]);
+  assert.equal(replaced.replaces, b);
+  await assert.rejects(client(chainQuote).chainQuote({ again: quoteId }), { code: "INVALID_PARAMS" });
+  await assert.rejects(client(actions.receiveQuote[1]).receiveQuote({ ...invoice, amountUnits: "19" }), { code: "INVALID_RESPONSE" });
+});
+
+test("totals are checked, in-flight amounts remain exact and refund progress stays visible", async () => {
+  const moving = { ...balance, units: "23", onChain: "0", arriving: "3", sending: "11" };
+  const reading = await client({ ...state, assets: [{ ...row, balance: moving }] }).state();
+  const pending = { ...entry, kind: "close", reason: null, feeSats: null, units: "3", sats: null, phase: "forced" };
+  const { rows } = await client(page(pending)).history({ unit: a });
+  const view = core.projectAssetSnapshot(snapshot, reading, rows);
+  assert.equal(view.assetBalance.arrivingUnits, "3");
+  assert.equal(view.assetBalance.sendingUnits, "11");
+  assert.equal(view.activity[0].status, "pending");
+  assert.equal(view.activity[0].asset.units, "3");
+  const broken = { ...row, balance: { ...moving, units: "34" } };
+  await assert.rejects(client({ ...state, assets: [broken] }).state(), { code: "INVALID_RESPONSE" });
+});
+
+test("a late result cannot supply a different unit's amount under this unit's name", async () => {
+  const reading = await client(state).state();
+  const receipt = { ...entry, ...swap, kind: "swap", unit: second };
+  const { rows } = await client(page(receipt)).history({ unit: b });
+  assert.throws(() => core.projectAssetSnapshot(snapshot, reading, rows), { code: "INVALID_RESPONSE" });
+  const switched = { ...entry, kind: "switch", feeSats: null, reason: null, phase: "returned", units: null, sats: null };
+  const history = await client(page(switched)).history({ unit: a });
+  const [item] = core.projectAssetSnapshot(snapshot, reading, history.rows).activity;
+  assert.equal(item.asset.units, null);
+  assert.equal(item.status, "failed");
+  await assert.rejects(client(page({ ...switched, phase: "paid" })).history({ unit: a }), { code: "INVALID_RESPONSE" });
+});
+
+test("an already aborted confirmation is not dispatched", async () => {
+  const controller = new AbortController();
+  controller.abort();
+  const calls = [];
+  await assert.rejects(client(send, undefined, calls).send(spend, controller.signal), { name: "AbortError" });
+  assert.deepEqual(calls, []);
 });

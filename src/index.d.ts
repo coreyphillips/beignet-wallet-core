@@ -110,6 +110,10 @@ export interface AssetBalance {
   sendablePayments: number | null;
   /** Units of it on chain, which cannot be paid with. While the channel closes they can be in the total too. */
   onChainUnits: string | null;
+  /** In a paired balance, units returning from closing channels. Already in the total. */
+  arrivingUnits?: string | null;
+  /** In a paired balance, outgoing payments and sends still under way. Outside the total. */
+  sendingUnits?: string;
 }
 export interface AssetLimit {
   /** The most one payment can be, or null when not known. */
@@ -1134,3 +1138,5 @@ export interface ParsedPrimary {
 }
 export function parsePrimaryUri(input: string): ParsedPrimary;
 export function parsePrimaryFallback(primary: ParsedPrimary, input?: string): ParsedPrimary | undefined;
+
+export * from "./paired-assets.js";
