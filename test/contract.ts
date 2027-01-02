@@ -181,3 +181,23 @@ const localClient: WalletClientInterface = new EmbeddedWalletClient({
 void localClient;
 void clients;
 void verifyContract;
+
+import { createPairedAssets, projectAssetSnapshot, type PairedAssets, type AssetSwapQuote } from "../src/index.js";
+async function verifyPairedAssets(wallet: WalletClientInterface) {
+  const snapshot = await wallet.snapshot();
+  const assets: PairedAssets = createPairedAssets({
+    walletId: snapshot.wallet.id,
+    network: snapshot.wallet.network,
+    canSpend: () => true,
+    request: async () => null,
+  });
+  const state = await assets.state();
+  const unit = state.selected;
+  projectAssetSnapshot(snapshot, state, (await assets.history({ unit })).rows);
+  const quote: AssetSwapQuote = await assets.swapQuote({ from: unit, to: "bitcoin", gets: 2 });
+  await assets.swap({ quoteId: quote.quoteId });
+  // @ts-expect-error A swap fixes one side.
+  await assets.swapQuote({ from: unit, to: "bitcoin", gets: 2, gives: "1" });
+  // @ts-expect-error The wallet never signs a payment in units with a number.
+  await assets.send({ quoteId: "opaque", maxUnits: 2 });
+}

@@ -52,9 +52,39 @@ The host adds `/api/wallets/:id/activity` for durable submitted Bitcoin payment 
 
 `Activity` and `SendResult` expose optional `feeKnown` and `feeEstimated` flags. If `feeKnown === false`, show the fee as unavailable. If `feeEstimated === true`, the displayed amount is the reviewed estimate/cap, not a measured charge; use “Estimated fee” in Activity or “Reviewed fee” on the result. Missing daemon fees are never presented as a known zero. This includes received JIT payments whose daemon record does not expose its deducted fee.
 
-## Amounts in an asset's units
+## Paired asset balances
 
-A wallet holds one unit at a time: bitcoin, or one asset, over one channel with its primary. A wallet whose record carries `assets: true` runs on an engine with the asset module, and only such a wallet is asked for anything under `/x/assets`. Every field below is absent from the snapshot of any other wallet, but for the `asset` of an Activity row, which stands wherever the engine marks a payment as one in units.
+Create one client per approved phone profile when the manager advertises `assetBalances: true`. Give it the approved wallet ID, network, a live `canSpend` check and the paired transport. Keep the client and any cached pages private to that host and profile. Discard them on revocation or a profile change.
+
+```js
+const assets = createPairedAssets({
+  walletId, network, canSpend,
+  request: (payload, signal) => transport.request(payload, signal),
+});
+const state = await assets.state(signal);
+const page = state.available && state.upgraded
+  ? await assets.history({ unit: state.selected }, signal)
+  : { rows: [] };
+const view = projectAssetSnapshot(snapshot, state, page.rows);
+```
+
+Use a fresh ordinary snapshot. Each request carries `walletId`, `network`, `op: "wallet"`, `units: 1` and a fixed action. The transport authenticates the peer and returns the unwrapped result or throws a coded refusal. Every method accepts an optional final abort signal. The client holds no credentials, quotes or transaction journal.
+
+- `state()` lists balances and setup progress. `offers()` lists current names and prices. `select({ unit })` persists the choice. Use `"bitcoin"` or the full asset ID. Selection moves no money. Refresh after a change.
+- `history({ unit, before?, limit? })` returns the newest rows first. Pass `next` as the next page's `before` until null. Both paging arguments are decimal strings. A later on-chain outcome can change a previously paid receipt or completed swap.
+- `projectAssetSnapshot` checks wallet and network and shows only the chosen side of a swap. Every `*Sats` value stays in bitcoin. Coins kept for claims are excluded from pending confirmed coins. `assetBalance.arrivingUnits` counts toward the total. `sendingUnits` is outside it. A missing amount stays unknown. A mismatched read fails with `INVALID_RESPONSE`.
+- `holdQuote({ assetId, receiveUnits? })` can upgrade a wallet. If the recovery method needs review on the host, handle `ASSET_UPGRADE_ON_UMBREL` or `RECOVERY_QUORUM_STICKY` there. Confirm with `hold({ quoteId })`. Use `holdCancel({ id })` while asking or opening.
+- `swapQuote` takes `from`, `to` and exactly one of `gives` or `gets`. Use integer sats for bitcoin and exact decimal strings of base units for assets. A quoted debit may round down. A requested credit is exact. Review both amounts and the fee before `swap({ quoteId })`.
+- `receiveQuote({ assetId, amountUnits })` reviews the net amount after opening fees. `receive({ quoteId, description? })` creates the invoice. `sendQuote({ assetId, request, amountUnits? })` reviews a payment. For an amountless invoice the quoted units reflect rounding through whole sats. Show those units and the fee, then use the reviewed `totalUnits` as `maxUnits` in `send({ quoteId, maxUnits })`.
+- `chainQuote({ assetId, address, satsPerVbyte? })` reviews a send of on-chain units. The answer names any previous quote it replaces. Use the reviewed fee as the ceiling in `chainSend({ quoteId, maxFeeSats })`.
+
+Check local time against the quote's remaining life using the time the request started plus `expiresAt - now`. Invalidate reviews when the chosen unit changes. Require a new review after expiry. Setup, cancellation, swaps and outgoing payments require spend permission. The manager checks it again.
+
+Keep the operation ID before dispatch. The client never retries. After `NO_ANSWER`, `RESULT_UNCERTAIN` or a disconnect, check state and history before offering another action. Look up a swap by `swapStatus({ id })`, an invoice or payment by `receiveStatus({ paymentHash })` or `sendStatus({ paymentHash })`, and an on-chain send by `chainStatus({ quoteId })`. A malformed acknowledgement of a write is uncertain. Never substitute a bitcoin payment.
+
+## Amounts in a dedicated asset wallet
+
+The following sections describe the separate single-channel client for records carrying `assets: true`. Its wallet holds one unit at a time, bitcoin or one asset, and reads the engine under `/x/assets`. A paired balance view uses the manager actions above.
 
 **The balance.** `snapshot()` adds:
 

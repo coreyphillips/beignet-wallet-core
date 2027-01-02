@@ -1,3 +1,6 @@
+import { WalletError } from "./wallet-error.js";
+export { WalletError };
+export { createPairedAssets, projectAssetSnapshot } from "./paired-assets.js";
 import { parsePrimaryUri, parsePrimaryFallback } from "./primary-uri.js";
 export { parsePrimaryUri, parsePrimaryFallback } from "./primary-uri.js";
 import { parsePayment, buildBip21 } from "./payment-uri.js";
@@ -164,14 +167,6 @@ const asTime = (value) => {
   const n = Number(value) || 0;
   return n > 0 && n < 1e12 ? n * 1000 : n;
 };
-export class WalletError extends Error {
-  constructor(message, code = "WALLET_ERROR", status) {
-    super(message);
-    this.name = "WalletError";
-    this.code = code;
-    this.status = status;
-  }
-}
 export function parseSats(input) {
   if (
     typeof input === "string" &&

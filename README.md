@@ -39,6 +39,12 @@ A deposit that a trusted primary's channel had taken in before it confirmed can 
 
 A wallet never shows less than it already knew: each read is folded into a per-wallet ledger of completed rows, so an engine that lists fewer payments, a failed lookup or a relaunch never shortens the history or moves a completed row back to pending, expired or failed. A deposit that was cancelled as above is the exception: its row turns to failed, and back if the deposit is in the channel after all. Payments and invoices share their payment hash, so a paid request becomes one received item. Matching channel funding transactions display as internal transfers. Explicit submitted Bitcoin sends retain their sent label. General activity exposes no payment preimage, seed, payment secret or unrestricted metadata. `feeKnown:false` means the daemon did not disclose a fee; `feeEstimated:true` means the value is a reviewed quote rather than an actual charge. Missing fees are never labeled as a known zero. Some recovery actions and transfers away from a previous primary still need advanced management tools. In host mode these are available through the host; embedded mode does not yet expose them. The journal reports its verified status; a pending initiation is not a confirmed transaction.
 
+## Paired asset balances
+
+An approved pairing with `assetBalances: true` can use `createPairedAssets` to select one of the wallet's balances, set up a new asset, swap between two balances, and pay or receive in units. The existing wallet, node and bitcoin channels stay in place. The phone supplies its authenticated transport and a live spending permission check.
+
+`projectAssetSnapshot` combines the ordinary snapshot with a fresh asset state and the selected unit's history. Bitcoin amounts stay in sats. Asset amounts stay in exact base-unit strings, including when a swap involves two assets. See [the paired balance contract](CONTRACT.md#paired-asset-balances) for review, cancellation and recovery after an interrupted call.
+
 ## Startup and synchronization
 
 `startWallet()` starts the selected host wallet only when the UI explicitly invokes it, such as selecting a stopped wallet. `refreshWallet()` performs the daemon's safe wallet refresh; use it before a manual refresh or pull-to-refresh snapshot. Snapshots themselves only read. The daemon already launches a bounded background startup sync, so the client does not duplicate it on every poll. A failed refresh remains an error rather than a zero balance.
